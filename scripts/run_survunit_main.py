@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import wilcoxon
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
 from data_loader import UnitRecord, load_battery_dataset, load_cmapss_dataset, split_units
@@ -72,6 +72,7 @@ def run_single_fold(
     n_stages: int = 3,
     eta_floor: float = 0.10,
     lead_time: float = 10.0,
+    maint_only: bool = False,
 ):
     tr_units, cal_units, te_units = split_units(units, train_frac=0.40, cal_frac=0.35, seed=seed)
     tr_cens = apply_industrial_censoring(tr_units, target_censor_rate=censor_rate, seed=seed * 17 + 1)
@@ -121,130 +122,131 @@ def run_single_fold(
         np.maximum(0.0, te_b.q_lo_1s - q1_p),
     )
 
-    # 3. CC-Unit-CQR
-    q2_cc = calibrate_ipcw_unit_cp(s_sym, cb_unc.unit_ids, unit_equal_map, alpha, finite_fallback=True)
-    q1_cc = calibrate_ipcw_unit_cp(s_1s, cb_unc.unit_ids, unit_equal_map, alpha, finite_fallback=True)
-    methods_preds["CC-Unit-CQR"] = (
-        np.maximum(0.0, cb_unc.q_lo_1s - q1_cc),
-        np.maximum(0.0, cb_all.q_lo_1s - q1_cc),
-        np.maximum(0.0, te_b.q_lo_2s - q2_cc),
-        te_b.q_hi_2s + q2_cc,
-        np.maximum(0.0, te_b.q_lo_1s - q1_cc),
-    )
-
-    # 4. CC-Unit-Stage
-    ql_cc, qh_cc = calibrate_asymmetric_survunit(
-        cb_unc.y_true, cb_unc.q_lo_2s, cb_unc.q_hi_2s, cb_unc.unit_ids, cal_stages_unc,
-        unit_equal_map, alpha=alpha, min_units_per_bin=8, stage_adaptive=True,
-    )
-    q1_ccs = calibrate_survunit_stage_cp(s_1s, cb_unc.unit_ids, cal_stages_unc, unit_equal_map, alpha, min_units_per_bin=8, finite_fallback=True)
-    methods_preds["CC-Unit-Stage"] = (
-        np.maximum(0.0, cb_unc.q_lo_1s - _apply_stage_map(q1_ccs, cal_stages_unc)),
-        np.maximum(0.0, cb_all.q_lo_1s - _apply_stage_map(q1_ccs, cal_stages_all)),
-        np.maximum(0.0, te_b.q_lo_2s - _apply_stage_map(ql_cc, te_stages)),
-        te_b.q_hi_2s + _apply_stage_map(qh_cc, te_stages),
-        np.maximum(0.0, te_b.q_lo_1s - _apply_stage_map(q1_ccs, te_stages)),
-    )
-
-    # 4b. CSA-Cutoff (Candes, Lei & Ren 2023 adaptation)
-    q2_csa, q1_csa = calibrate_csa_cutoff(cal_cens, cb_unc, alpha=alpha, cutoff_quantile=0.35)
-    methods_preds["CSA-Cutoff"] = (
-        np.maximum(0.0, cb_unc.q_lo_1s - q1_csa),
-        np.maximum(0.0, cb_all.q_lo_1s - q1_csa),
-        np.maximum(0.0, te_b.q_lo_2s - q2_csa),
-        te_b.q_hi_2s + q2_csa,
-        np.maximum(0.0, te_b.q_lo_1s - q1_csa),
-    )
-
-    # 5. IPCW-SurvUnit-Sym (ablation)
-    q2_sym = calibrate_ipcw_unit_cp(s_sym, cb_unc.unit_ids, ipcw_map, alpha, finite_fallback=True)
-    q1_sym = calibrate_ipcw_unit_cp(s_1s, cb_unc.unit_ids, ipcw_map, alpha, finite_fallback=True)
-    methods_preds["IPCW-SurvUnit-Sym"] = (
-        np.maximum(0.0, cb_unc.q_lo_1s - q1_sym),
-        np.maximum(0.0, cb_all.q_lo_1s - q1_sym),
-        np.maximum(0.0, te_b.q_lo_2s - q2_sym),
-        te_b.q_hi_2s + q2_sym,
-        np.maximum(0.0, te_b.q_lo_1s - q1_sym),
-    )
-
-    # 6. IPCW-SurvUnit (v3 pure IPCW asymmetric stage-adaptive)
-    ql_ip, qh_ip = calibrate_asymmetric_survunit(
-        cb_unc.y_true, cb_unc.q_lo_2s, cb_unc.q_hi_2s, cb_unc.unit_ids, cal_stages_unc,
-        ipcw_map, alpha=alpha, min_units_per_bin=8, stage_adaptive=True,
-    )
-    q1_ip = calibrate_survunit_stage_cp(s_1s, cb_unc.unit_ids, cal_stages_unc, ipcw_map, alpha, min_units_per_bin=8, finite_fallback=True)
-    methods_preds["IPCW-SurvUnit"] = (
-        np.maximum(0.0, cb_unc.q_lo_1s - _apply_stage_map(q1_ip, cal_stages_unc)),
-        np.maximum(0.0, cb_all.q_lo_1s - _apply_stage_map(q1_ip, cal_stages_all)),
-        np.maximum(0.0, te_b.q_lo_2s - _apply_stage_map(ql_ip, te_stages)),
-        te_b.q_hi_2s + _apply_stage_map(qh_ip, te_stages),
-        np.maximum(0.0, te_b.q_lo_1s - _apply_stage_map(q1_ip, te_stages)),
-    )
-
-    rul_cap = 125.0 if ds_name.startswith("FD") else None
-
-    # 7. DR-SurvUnit-Global (v4 Martingale AIPCW global)
-    ql_drg, qh_drg, q1_drg = calibrate_dr_survunit_stage_cp(
-        cal_cens, cb_unc, cb_all, cal_stages_unc, cal_stages_all,
-        alpha=alpha, eta=eta_floor, censoring_model="km", stage_adaptive=False, rul_cap=rul_cap,
-    )
-    methods_preds["DR-SurvUnit-Global"] = (
-        np.maximum(0.0, cb_unc.q_lo_1s - q1_drg[-1]),
-        np.maximum(0.0, cb_all.q_lo_1s - q1_drg[-1]),
-        np.maximum(0.0, te_b.q_lo_2s - ql_drg[-1]),
-        te_b.q_hi_2s + qh_drg[-1],
-        np.maximum(0.0, te_b.q_lo_1s - q1_drg[-1]),
-    )
-
-    # 8. DR-SurvUnit-CP (v4 FULL: Cross-Fitted Exact Martingale AIPCW + F_u-Predictable Bounds + Ratio-AIPCW Stage Shrinkage)
-    ql_dr, qh_dr, q1_dr = calibrate_dr_survunit_stage_cp(
-        cal_cens, cb_unc, cb_all, cal_stages_unc, cal_stages_all,
-        alpha=alpha, eta=eta_floor, censoring_model="km", stage_adaptive=True, min_unc_units=6, rul_cap=rul_cap,
-    )
-    methods_preds["DR-SurvUnit-CP"] = (
-        np.maximum(0.0, cb_unc.q_lo_1s - _apply_stage_map(q1_dr, cal_stages_unc)),
-        np.maximum(0.0, cb_all.q_lo_1s - _apply_stage_map(q1_dr, cal_stages_all)),
-        np.maximum(0.0, te_b.q_lo_2s - _apply_stage_map(ql_dr, te_stages)),
-        te_b.q_hi_2s + _apply_stage_map(qh_dr, te_stages),
-        np.maximum(0.0, te_b.q_lo_1s - _apply_stage_map(q1_dr, te_stages)),
-    )
-
-    tau_cal, tail_exceed_rate = compute_tail_positivity_rate(
-        cal_cens, np.array([u.total_life for u in te_units], dtype=np.float64), eta=eta_floor
-    )
-
     cal_rows = []
-    mae = float(np.mean(np.abs(te_b.y_true - te_b.y_point)))
-    for m_name, (_, _, lo2, hi2, lo1) in methods_preds.items():
-        lo2_c = np.maximum(0.0, lo2)
-        hi2_c = np.maximum(lo2_c, hi2)
-        lo1_c = np.maximum(0.0, lo1)
-        ev2 = evaluate_intervals(te_b.y_true, lo2_c, hi2_c, te_b.unit_ids, stages=te_stages, alpha=alpha)
-        ev1 = evaluate_one_sided(te_b.y_true, lo1_c, te_b.unit_ids, stages=te_stages, alpha=alpha)
-        cal_rows.append({
-            "dataset": ds_name,
-            "censor_rate": censor_rate,
-            "realized_cens": realized_cal_cens,
-            "tail_exceed_rate": tail_exceed_rate,
-            "seed": seed,
-            "method": m_name,
-            "mae": mae,
-            "ess_ratio": ess_ratio,
-            "n_cal_unc": len(cal_unc_units),
-            "cov2_unit": ev2["unit_cov_mean"],
-            "cov2_q10": ev2["unit_cov_q10"],
-            "cov2_worst_stage": ev2["worst_stage_cov"],
-            "width2": ev2["unit_width_mean"],
-            "winkler2": ev2["unit_winkler_mean"],
-            "cov1_unit": ev1["unit_cov_mean"],
-            "cov1_q10": ev1["unit_cov_q10"],
-            "cov1_worst_stage": ev1["worst_stage_cov"],
-            "margin1": ev1["unit_margin_mean"],
-            "pinball1": ev1["unit_pinball_mean"],
-            "stage0_cov2": ev2.get("stage0_cov", np.nan),
-            "stage1_cov2": ev2.get("stage1_cov", np.nan),
-            "stage2_cov2": ev2.get("stage2_cov", np.nan),
-        })
+    if not maint_only:
+        # 3. CC-Unit-CQR
+        q2_cc = calibrate_ipcw_unit_cp(s_sym, cb_unc.unit_ids, unit_equal_map, alpha, finite_fallback=True)
+        q1_cc = calibrate_ipcw_unit_cp(s_1s, cb_unc.unit_ids, unit_equal_map, alpha, finite_fallback=True)
+        methods_preds["CC-Unit-CQR"] = (
+            np.maximum(0.0, cb_unc.q_lo_1s - q1_cc),
+            np.maximum(0.0, cb_all.q_lo_1s - q1_cc),
+            np.maximum(0.0, te_b.q_lo_2s - q2_cc),
+            te_b.q_hi_2s + q2_cc,
+            np.maximum(0.0, te_b.q_lo_1s - q1_cc),
+        )
+
+        # 4. CC-Unit-Stage
+        ql_cc, qh_cc = calibrate_asymmetric_survunit(
+            cb_unc.y_true, cb_unc.q_lo_2s, cb_unc.q_hi_2s, cb_unc.unit_ids, cal_stages_unc,
+            unit_equal_map, alpha=alpha, min_units_per_bin=8, stage_adaptive=True,
+        )
+        q1_ccs = calibrate_survunit_stage_cp(s_1s, cb_unc.unit_ids, cal_stages_unc, unit_equal_map, alpha, min_units_per_bin=8, finite_fallback=True)
+        methods_preds["CC-Unit-Stage"] = (
+            np.maximum(0.0, cb_unc.q_lo_1s - _apply_stage_map(q1_ccs, cal_stages_unc)),
+            np.maximum(0.0, cb_all.q_lo_1s - _apply_stage_map(q1_ccs, cal_stages_all)),
+            np.maximum(0.0, te_b.q_lo_2s - _apply_stage_map(ql_cc, te_stages)),
+            te_b.q_hi_2s + _apply_stage_map(qh_cc, te_stages),
+            np.maximum(0.0, te_b.q_lo_1s - _apply_stage_map(q1_ccs, te_stages)),
+        )
+
+        # 4b. CSA-Cutoff (Candes, Lei & Ren 2023 adaptation)
+        q2_csa, q1_csa = calibrate_csa_cutoff(cal_cens, cb_unc, alpha=alpha, cutoff_quantile=0.35)
+        methods_preds["CSA-Cutoff"] = (
+            np.maximum(0.0, cb_unc.q_lo_1s - q1_csa),
+            np.maximum(0.0, cb_all.q_lo_1s - q1_csa),
+            np.maximum(0.0, te_b.q_lo_2s - q2_csa),
+            te_b.q_hi_2s + q2_csa,
+            np.maximum(0.0, te_b.q_lo_1s - q1_csa),
+        )
+
+        # 5. IPCW-SurvUnit-Sym (ablation)
+        q2_sym = calibrate_ipcw_unit_cp(s_sym, cb_unc.unit_ids, ipcw_map, alpha, finite_fallback=True)
+        q1_sym = calibrate_ipcw_unit_cp(s_1s, cb_unc.unit_ids, ipcw_map, alpha, finite_fallback=True)
+        methods_preds["IPCW-SurvUnit-Sym"] = (
+            np.maximum(0.0, cb_unc.q_lo_1s - q1_sym),
+            np.maximum(0.0, cb_all.q_lo_1s - q1_sym),
+            np.maximum(0.0, te_b.q_lo_2s - q2_sym),
+            te_b.q_hi_2s + q2_sym,
+            np.maximum(0.0, te_b.q_lo_1s - q1_sym),
+        )
+
+        # 6. IPCW-SurvUnit (v3 pure IPCW asymmetric stage-adaptive)
+        ql_ip, qh_ip = calibrate_asymmetric_survunit(
+            cb_unc.y_true, cb_unc.q_lo_2s, cb_unc.q_hi_2s, cb_unc.unit_ids, cal_stages_unc,
+            ipcw_map, alpha=alpha, min_units_per_bin=8, stage_adaptive=True,
+        )
+        q1_ip = calibrate_survunit_stage_cp(s_1s, cb_unc.unit_ids, cal_stages_unc, ipcw_map, alpha, min_units_per_bin=8, finite_fallback=True)
+        methods_preds["IPCW-SurvUnit"] = (
+            np.maximum(0.0, cb_unc.q_lo_1s - _apply_stage_map(q1_ip, cal_stages_unc)),
+            np.maximum(0.0, cb_all.q_lo_1s - _apply_stage_map(q1_ip, cal_stages_all)),
+            np.maximum(0.0, te_b.q_lo_2s - _apply_stage_map(ql_ip, te_stages)),
+            te_b.q_hi_2s + _apply_stage_map(qh_ip, te_stages),
+            np.maximum(0.0, te_b.q_lo_1s - _apply_stage_map(q1_ip, te_stages)),
+        )
+
+        rul_cap = 125.0 if ds_name.startswith("FD") else None
+
+        # 7. DR-SurvUnit-Global (v4 Martingale AIPCW global)
+        ql_drg, qh_drg, q1_drg = calibrate_dr_survunit_stage_cp(
+            cal_cens, cb_unc, cb_all, cal_stages_unc, cal_stages_all,
+            alpha=alpha, eta=eta_floor, censoring_model="km", stage_adaptive=False, rul_cap=rul_cap,
+        )
+        methods_preds["DR-SurvUnit-Global"] = (
+            np.maximum(0.0, cb_unc.q_lo_1s - q1_drg[-1]),
+            np.maximum(0.0, cb_all.q_lo_1s - q1_drg[-1]),
+            np.maximum(0.0, te_b.q_lo_2s - ql_drg[-1]),
+            te_b.q_hi_2s + qh_drg[-1],
+            np.maximum(0.0, te_b.q_lo_1s - q1_drg[-1]),
+        )
+
+        # 8. DR-SurvUnit-CP (v4 FULL: Cross-Fitted Exact Martingale AIPCW + F_u-Predictable Bounds + Ratio-AIPCW Stage Shrinkage)
+        ql_dr, qh_dr, q1_dr = calibrate_dr_survunit_stage_cp(
+            cal_cens, cb_unc, cb_all, cal_stages_unc, cal_stages_all,
+            alpha=alpha, eta=eta_floor, censoring_model="km", stage_adaptive=True, min_unc_units=6, rul_cap=rul_cap,
+        )
+        methods_preds["DR-SurvUnit-CP"] = (
+            np.maximum(0.0, cb_unc.q_lo_1s - _apply_stage_map(q1_dr, cal_stages_unc)),
+            np.maximum(0.0, cb_all.q_lo_1s - _apply_stage_map(q1_dr, cal_stages_all)),
+            np.maximum(0.0, te_b.q_lo_2s - _apply_stage_map(ql_dr, te_stages)),
+            te_b.q_hi_2s + _apply_stage_map(qh_dr, te_stages),
+            np.maximum(0.0, te_b.q_lo_1s - _apply_stage_map(q1_dr, te_stages)),
+        )
+
+        tau_cal, tail_exceed_rate = compute_tail_positivity_rate(
+            cal_cens, np.array([u.total_life for u in te_units], dtype=np.float64), eta=eta_floor
+        )
+
+        mae = float(np.mean(np.abs(te_b.y_true - te_b.y_point)))
+        for m_name, (_, _, lo2, hi2, lo1) in methods_preds.items():
+            lo2_c = np.maximum(0.0, lo2)
+            hi2_c = np.maximum(lo2_c, hi2)
+            lo1_c = np.maximum(0.0, lo1)
+            ev2 = evaluate_intervals(te_b.y_true, lo2_c, hi2_c, te_b.unit_ids, stages=te_stages, alpha=alpha)
+            ev1 = evaluate_one_sided(te_b.y_true, lo1_c, te_b.unit_ids, stages=te_stages, alpha=alpha)
+            cal_rows.append({
+                "dataset": ds_name,
+                "censor_rate": censor_rate,
+                "realized_cens": realized_cal_cens,
+                "tail_exceed_rate": tail_exceed_rate,
+                "seed": seed,
+                "method": m_name,
+                "mae": mae,
+                "ess_ratio": ess_ratio,
+                "n_cal_unc": len(cal_unc_units),
+                "cov2_unit": ev2["unit_cov_mean"],
+                "cov2_q10": ev2["unit_cov_q10"],
+                "cov2_worst_stage": ev2["worst_stage_cov"],
+                "width2": ev2["unit_width_mean"],
+                "winkler2": ev2["unit_winkler_mean"],
+                "cov1_unit": ev1["unit_cov_mean"],
+                "cov1_q10": ev1["unit_cov_q10"],
+                "cov1_worst_stage": ev1["worst_stage_cov"],
+                "margin1": ev1["unit_margin_mean"],
+                "pinball1": ev1["unit_pinball_mean"],
+                "stage0_cov2": ev2.get("stage0_cov", np.nan),
+                "stage1_cov2": ev2.get("stage1_cov", np.nan),
+                "stage2_cov2": ev2.get("stage2_cov", np.nan),
+            })
 
     # --- Maintenance Policies (Theorem 4: ZERO DATA-SNOOPING on fixed training-stage q_lo_1s!) ---
     cal_u_ids = np.unique(cb_unc.unit_ids)
@@ -310,6 +312,7 @@ def run_single_fold(
 
 def main():
     t0 = time.time()
+    maint_only = "--maint-only" in sys.argv[1:]
     datasets = load_all_eight_datasets()
     censor_rates = [0.0, 0.20, 0.40, 0.60]
     seeds = [42, 43, 44, 45, 46]
@@ -319,16 +322,19 @@ def main():
         ds_t0 = time.time()
         for c_rate in censor_rates:
             for seed in seeds:
-                c_rows, m_rows = run_single_fold(ds_name, units, c_rate, seed)
+                c_rows, m_rows = run_single_fold(ds_name, units, c_rate, seed, maint_only=maint_only)
                 all_cal.extend(c_rows)
                 all_maint.extend(m_rows)
         print(f"[{ds_name}] done in {time.time() - ds_t0:.1f}s", flush=True)
 
-    df_cal = pd.DataFrame(all_cal)
     df_maint = pd.DataFrame(all_maint)
-    assert np.all(np.isfinite(df_cal["winkler2"]))
-    df_cal.to_csv(os.path.join(OUT_DIR, "main_calibration.csv"), index=False)
     df_maint.to_csv(os.path.join(OUT_DIR, "main_maintenance.csv"), index=False)
+    if maint_only:
+        df_cal = pd.read_csv(os.path.join(OUT_DIR, "main_calibration.csv"))
+    else:
+        df_cal = pd.DataFrame(all_cal)
+        assert np.all(np.isfinite(df_cal["winkler2"]))
+        df_cal.to_csv(os.path.join(OUT_DIR, "main_calibration.csv"), index=False)
 
     # Paired Wilcoxon tests comparing DR-SurvUnit-CP vs ALL baselines (including v3 IPCW-SurvUnit!)
     stats_rows = []

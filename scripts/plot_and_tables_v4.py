@@ -11,7 +11,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 RES_DIR = os.path.join(ROOT, "results")
 FIG_DIR = os.path.join(ROOT, "figures")
 TAB_DIR = os.path.join(ROOT, "tables")
@@ -565,19 +565,20 @@ def write_all_tables(df_cal, df_maint, df_off, df_bat, df_cov, df_dr, df_rt):
     lines += [r"\bottomrule", r"\end{tabular}%", r"}", r"\end{table*}"]
     open(os.path.join(TAB_DIR, "tab_backbones_official.tex"), "w").write("\n".join(lines) + "\n")
 
-    # Table: Strong covariate-dependent (40/60/70%) + Informative state-dependent censoring stress test
-    cm_list = [
+    # Table: Strong static covariate (40/60/70%) + Dynamic CAR (40/60%) + Unobservable MNAR stress test (40%)
+    cm_base = [
         ("Pooled-CQR", "Pooled-CQR"),
         ("CC-Unit-CQR", "CC-Unit-CQR"),
         ("IPCW-KM", "IPCW-KM"),
         ("IPCW-Cox", "IPCW-Cox"),
         ("DR-SurvUnit-KM", "DR-SurvUnit-KM"),
-        ("DR-SurvUnit-Cox", "\\textbf{DR-SurvUnit-Cox (Ours)}"),
+        ("DR-SurvUnit-Cox", "DR-SurvUnit-Cox"),
+        ("DR-SurvUnit-DynCox", "\\textbf{DR-SurvUnit-DynCox (Ours)}"),
     ]
     g_cov = df_cov.groupby(["mechanism", "censor_rate", "method"])[["cov2_unit", "cov2_q10", "winkler2", "pinball1"]].mean()
     lines = [
         r"\begin{table}[!t]", r"\centering",
-        r"\caption{Stress tests across 8 benchmarks $\times$ 3 seeds: strong operating-regime covariate-dependent censoring ($C_k \perp E_k \mid Z_k$, up to 70\%) and informative state-dependent censoring (deliberately violating Assumption~\ref{ass:censor} at 40\%).}",
+        r"\caption{Stress tests across 8 benchmarks $\times$ 3 seeds: strong static covariate censoring (Cov-40\%--70\%), dynamic online health-triggered CAR censoring (CAR-40\%--60\%, satisfied by Eq.~\eqref{eq:car_assumption} and \texttt{DynCox}), and unobservable MNAR informative censoring (Inf-40\%, deliberately violating CAR).}",
         r"\label{tab:cov_extreme}", r"\footnotesize",
         r"\resizebox{\columnwidth}{!}{%",
         r"\begin{tabular}{llrrrr}", r"\toprule",
@@ -588,18 +589,26 @@ def write_all_tables(df_cal, df_maint, df_off, df_bat, df_cov, df_dr, df_rt):
         ("strong_covariate", 0.40, "Cov-40\\%"),
         ("strong_covariate", 0.60, "Cov-60\\%"),
         ("strong_covariate", 0.70, "Cov-70\\%"),
+        ("dynamic_health_car", 0.40, "CAR-40\\%"),
+        ("dynamic_health_car", 0.60, "CAR-60\\%"),
         ("informative_state", 0.40, "Inf-40\\%"),
     ]
-    for ri, (mech, cr, rlbl) in enumerate(regimes):
+    active_regimes = [rg for rg in regimes if (rg[0], rg[1]) in g_cov.index]
+    for ri, (mech, cr, rlbl) in enumerate(active_regimes):
         sub = g_cov.loc[(mech, cr)]
         bw, bp = sub["winkler2"].min(), sub["pinball1"].min()
-        for j, (mk, md) in enumerate(cm_list):
+        row_idx = 0
+        for mk, md in cm_base:
+            if mk not in sub.index:
+                continue
+            md_use = "\\textbf{DR-SurvUnit-Cox (Ours)}" if (mk == "DR-SurvUnit-Cox" and "DR-SurvUnit-DynCox" not in sub.index) else md
             r = sub.loc[mk]
-            cs = rlbl if j == 0 else ""
+            cs = rlbl if row_idx == 0 else ""
             ws = f"\\textbf{{{r['winkler2']:.1f}}}" if abs(r["winkler2"] - bw) < 1e-6 else f"{r['winkler2']:.1f}"
             ps = f"\\textbf{{{r['pinball1']:.2f}}}" if abs(r["pinball1"] - bp) < 1e-6 else f"{r['pinball1']:.2f}"
-            lines.append(f"{cs} & {md} & {r['cov2_unit']:.3f} & {r['cov2_q10']:.3f} & {ws} & {ps} \\\\")
-        if ri < len(regimes) - 1:
+            lines.append(f"{cs} & {md_use} & {r['cov2_unit']:.3f} & {r['cov2_q10']:.3f} & {ws} & {ps} \\\\")
+            row_idx += 1
+        if ri < len(active_regimes) - 1:
             lines.append(r"\midrule")
     lines += [r"\bottomrule", r"\end{tabular}%", r"}", r"\end{table}"]
     open(os.path.join(TAB_DIR, "tab_cov_extreme.tex"), "w").write("\n".join(lines) + "\n")
@@ -643,18 +652,28 @@ def write_all_tables(df_cal, df_maint, df_off, df_bat, df_cov, df_dr, df_rt):
     lines += [r"\bottomrule", r"\end{tabular}%", r"}", r"\end{table*}"]
     open(os.path.join(TAB_DIR, "tab_maintenance.tex"), "w").write("\n".join(lines) + "\n")
 
-    # Table: Runtime Ledger (v4)
+    # Table: Runtime Ledger (v6 with DynCox)
+    has_dyn = "dyn_cox_ms" in df_rt.columns
+    col_spec = r"lrrrrrrr" if has_dyn else r"lrrrrrr"
+    hdr = (
+        r"Dataset & $K_{\mathrm{cal}}$ ($K_u$) & Rows & Cox (ms) & DynCox (ms) & DR-CP (ms) & DR-CRC (ms) & Online ($\mu$s/cyc) \\"
+        if has_dyn else
+        r"Dataset & $K_{\mathrm{cal}}$ ($K_u$) & Rows & Cox (ms) & DR-CP (ms) & DR-CRC (ms) & Online ($\mu$s/cyc) \\"
+    )
     lines = [
         r"\begin{table}[!t]", r"\centering",
         r"\caption{Measured wall-clock calibration and online deployment latency on a single CPU (Apple M4, 40\% censoring, $G=3$ causal stages).}",
         r"\label{tab:runtime}", r"\footnotesize",
         r"\resizebox{\columnwidth}{!}{%",
-        r"\begin{tabular}{lrrrrrr}", r"\toprule",
-        r"Dataset & $K_{\mathrm{cal}}$ ($K_u$) & Rows & Cox (ms) & DR-CP (ms) & DR-CRC (ms) & Online ($\mu$s/cyc) \\",
+        f"\\begin{{tabular}}{{{col_spec}}}", r"\toprule",
+        hdr,
         r"\midrule",
     ]
     for _, r in df_rt.iterrows():
-        lines.append(f"{r['dataset']} & {int(r['K_cal'])} ({int(r['K_unc'])}) & {int(r['rows']):,} & {r['cox_ms']:.1f} & {r['dr_cp_ms']:.1f} & {r['dr_crc_ms']:.1f} & {r['online_us']:.2f} \\\\")
+        if has_dyn:
+            lines.append(f"{r['dataset']} & {int(r['K_cal'])} ({int(r['K_unc'])}) & {int(r['rows']):,} & {r['cox_ms']:.1f} & {r['dyn_cox_ms']:.1f} & {r['dr_cp_ms']:.1f} & {r['dr_crc_ms']:.1f} & {r['online_us']:.2f} \\\\")
+        else:
+            lines.append(f"{r['dataset']} & {int(r['K_cal'])} ({int(r['K_unc'])}) & {int(r['rows']):,} & {r['cox_ms']:.1f} & {r['dr_cp_ms']:.1f} & {r['dr_crc_ms']:.1f} & {r['online_us']:.2f} \\\\")
     lines += [r"\bottomrule", r"\end{tabular}%", r"}", r"\end{table}"]
     open(os.path.join(TAB_DIR, "tab_runtime.tex"), "w").write("\n".join(lines) + "\n")
 

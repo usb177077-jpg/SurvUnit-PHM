@@ -15,13 +15,14 @@ import pandas as pd
 from scipy.stats import norm
 from sklearn.isotonic import IsotonicRegression
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
 from data_loader import UnitRecord, load_battery_dataset, load_cmapss_dataset, split_units
 from phm_backbones import BiLSTMQuantile, CNNGRUQuantile, DeepEnsembleMLP, QuantileHGB
 from survunit_core import (
     CoxCensoringModel,
+    DynamicCoxCensoringModel,
     apply_industrial_censoring,
     calibrate_asymmetric_survunit,
     calibrate_dr_survunit_crc,
@@ -195,11 +196,14 @@ def run_covariate_and_extreme_censoring():
     for fd in ["FD001", "FD002", "FD003", "FD004"]:
         ds_map[fd], _ = load_cmapss_dataset(RAW_ROOT, fd)
 
-    # Strong operating-regime covariate censoring (40%, 60%, 70%) + Informative (Ass. 2 violation) at 40%
+    # Strong static covariate censoring (40/60/70%), Dynamic health-triggered CAR censoring (40/60%),
+    # and unobservable MNAR informative censoring stress test (40%, violating CAR)
     configs = [
         ("strong_covariate", 0.40),
         ("strong_covariate", 0.60),
         ("strong_covariate", 0.70),
+        ("dynamic_health_car", 0.40),
+        ("dynamic_health_car", 0.60),
         ("informative_state", 0.40),
     ]
     for ds_name, units in ds_map.items():
@@ -235,6 +239,9 @@ def run_covariate_and_extreme_censoring():
                     "DR-SurvUnit-KM": p_km["DR-SurvUnit-CP"],
                     "DR-SurvUnit-Cox": p_cox["DR-SurvUnit-CP"],
                 }
+                if mech in ("dynamic_health_car", "informative_state"):
+                    p_dyn, _ = evaluate_calibrators_v4(cal_c, cb_unc, cb_all, te_b, cal_ipcw_cox, alpha=0.10, censoring_model="dyn_cox", rul_cap=rul_cap)
+                    all_cands["DR-SurvUnit-DynCox"] = p_dyn["DR-SurvUnit-CP"]
                 for m_name, (lo2, hi2, lo1) in all_cands.items():
                     ev2 = evaluate_intervals(te_b.y_true, lo2, hi2, te_b.unit_ids, stages=te_st, alpha=0.10)
                     ev1 = evaluate_one_sided(te_b.y_true, lo1, te_b.unit_ids, stages=te_st, alpha=0.10)
@@ -407,6 +414,16 @@ def run_ablations_cases_runtime():
                 CoxCensoringModel(l2_reg=2.0).fit(T_arr, D_arr, Z_arr)
                 t_cox = (time.perf_counter() - t0) * 1000.0
 
+                dyn_seqs_rt = []
+                for cu in cal_c:
+                    m_u = cb_all.unit_ids == cu.base.unit_id
+                    yp_u = cb_all.y_point[m_u]
+                    hi_u = cu.truncated_record.hi[: len(yp_u)] if len(cu.truncated_record.hi) >= len(yp_u) else np.zeros(len(yp_u))
+                    dyn_seqs_rt.append(np.column_stack([hi_u, yp_u]))
+                t0 = time.perf_counter()
+                DynamicCoxCensoringModel(l2_reg=4.0, max_z_pcs=1).fit(T_arr, D_arr, dyn_seqs_rt, Z_arr)
+                t_dyn_cox = (time.perf_counter() - t0) * 1000.0
+
                 t0 = time.perf_counter()
                 ql_dr, qh_dr, q1_dr = calibrate_dr_survunit_stage_cp(cal_c, cb_unc, cb_all, st_unc, st_all, alpha=0.10, eta=0.10, rul_cap=rul_cap)
                 t_dr_cp = (time.perf_counter() - t0) * 1000.0
@@ -424,7 +441,7 @@ def run_ablations_cases_runtime():
                 t0 = time.perf_counter()
                 _ = np.maximum(0.0, te_b.q_lo_2s - _apply_stage_map(ql_dr, st_te))
                 t_on_us = (time.perf_counter() - t0) * 1e6 / len(te_b.y_true)
-                rt_rows.append({"dataset": ds_name, "K_cal": len(cal_c), "K_unc": len(cal_unc), "rows": len(cb_unc.y_true), "cox_ms": t_cox, "dr_cp_ms": t_dr_cp, "dr_crc_ms": t_dr_crc, "online_us": t_on_us})
+                rt_rows.append({"dataset": ds_name, "K_cal": len(cal_c), "K_unc": len(cal_unc), "rows": len(cb_unc.y_true), "cox_ms": t_cox, "dyn_cox_ms": t_dyn_cox, "dr_cp_ms": t_dr_cp, "dr_crc_ms": t_dr_crc, "online_us": t_on_us})
 
                 # Extract physical case study (selecting representative unit with safe DR trigger & positive Winkler gain)
                 preds, _ = evaluate_calibrators_v4(cal_c, cb_unc, cb_all, te_b, cal_ipcw, alpha=0.10, rul_cap=rul_cap)
@@ -534,12 +551,18 @@ def run_ablations_cases_runtime():
 
 def main():
     t0 = time.time()
-    run_official_cmapss_4backbones()
-    run_battery_4backbones()
-    run_covariate_and_extreme_censoring()
-    run_double_robustness_and_convergence()
-    run_ablations_cases_runtime()
-    print(f"\n=== EXP 2 v4 ALL DONE in {time.time() - t0:.1f}s ===", flush=True)
+    parts = set(sys.argv[1:]) if len(sys.argv) > 1 else {"A", "B", "C", "D", "E"}
+    if "A" in parts:
+        run_official_cmapss_4backbones()
+    if "B" in parts:
+        run_battery_4backbones()
+    if "C" in parts:
+        run_covariate_and_extreme_censoring()
+    if "D" in parts:
+        run_double_robustness_and_convergence()
+    if "E" in parts:
+        run_ablations_cases_runtime()
+    print(f"\n=== EXP 2 v6 PARTS {sorted(parts)} DONE in {time.time() - t0:.1f}s ===", flush=True)
 
 
 if __name__ == "__main__":
