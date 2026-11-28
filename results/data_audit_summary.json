@@ -1,0 +1,139 @@
+{
+  "MIT": {
+    "domain": "battery",
+    "n_units": 125,
+    "total_rows": 85577,
+    "n_features": 21,
+    "life_min_med_max": [
+      36,
+      622,
+      2156
+    ],
+    "end_soh_q10_med_q90": [
+      0.828,
+      0.839,
+      0.858
+    ],
+    "sub_domains": [
+      "2017-05-12",
+      "2017-06-30",
+      "2018-04-12"
+    ]
+  },
+  "HUST": {
+    "domain": "battery",
+    "n_units": 77,
+    "total_rows": 144366,
+    "n_features": 21,
+    "life_min_med_max": [
+      1123,
+      1855,
+      2672
+    ],
+    "end_soh_q10_med_q90": [
+      0.8,
+      0.801,
+      0.802
+    ],
+    "sub_domains": [
+      "HUST"
+    ]
+  },
+  "TJU": {
+    "domain": "battery",
+    "n_units": 126,
+    "total_rows": 57352,
+    "n_features": 21,
+    "life_min_med_max": [
+      30,
+      390,
+      1246
+    ],
+    "end_soh_q10_med_q90": [
+      0.714,
+      0.724,
+      0.836
+    ],
+    "sub_domains": [
+      "Dataset_1_NCA_battery",
+      "Dataset_2_NCM_battery",
+      "Dataset_3_NCM_NCA_battery"
+    ]
+  },
+  "XJTU": {
+    "domain": "battery",
+    "n_units": 55,
+    "total_rows": 23297,
+    "n_features": 21,
+    "life_min_med_max": [
+      121,
+      392,
+      942
+    ],
+    "end_soh_q10_med_q90": [
+      0.791,
+      0.804,
+      0.827
+    ],
+    "sub_domains": [
+      "2C",
+      "3C",
+      "R2.5",
+      "R3",
+      "RW",
+      "Sim"
+    ]
+  },
+  "FD001": {
+    "domain": "turbofan",
+    "n_train_units": 100,
+    "n_test_units": 100,
+    "train_rows": 20631,
+    "test_rows": 13096,
+    "n_features": 52,
+    "train_life_min_med_max": [
+      128,
+      199,
+      362
+    ]
+  },
+  "FD002": {
+    "domain": "turbofan",
+    "n_train_units": 260,
+    "n_test_units": 259,
+    "train_rows": 53759,
+    "test_rows": 33991,
+    "n_features": 52,
+    "train_life_min_med_max": [
+      128,
+      199,
+      378
+    ]
+  },
+  "FD003": {
+    "domain": "turbofan",
+    "n_train_units": 100,
+    "n_test_units": 100,
+    "train_rows": 24720,
+    "test_rows": 16596,
+    "n_features": 52,
+    "train_life_min_med_max": [
+      145,
+      220,
+      525
+    ]
+  },
+  "FD004": {
+    "domain": "turbofan",
+    "n_train_units": 249,
+    "n_test_units": 248,
+    "train_rows": 61249,
+    "test_rows": 41214,
+    "n_features": 52,
+    "train_life_min_med_max": [
+      128,
+      234,
+      543
+    ]
+  }
+}
