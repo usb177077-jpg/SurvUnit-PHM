@@ -256,3 +256,43 @@ def test_all_four_backbones_end_to_end():
         assert np.all(b.q_lo_2s <= b.y_point + 1e-6)
         assert np.all(b.q_hi_2s >= b.y_point - 1e-6)
         assert np.all(b.q_lo_1s <= b.y_point + 1e-6)
+
+
+def test_strict_5fold_crossfitting_and_tail_positivity():
+    """Verify strict V-fold cross-fitting produces valid finite quantiles and exact tail positivity rate."""
+    from survunit_core import calibrate_dr_survunit_stage_cp, compute_causal_stage_bins, compute_tail_positivity_rate
+    units = _make_synthetic_fleet(90, seed=31)
+    tr, cal, te = units[:35], units[35:70], units[70:]
+    cal_c = apply_industrial_censoring(cal, target_censor_rate=0.45, seed=31)
+    cal_unc = [cu.base for cu in cal_c if cu.event == 1]
+    cal_all = [cu.truncated_record for cu in cal_c]
+    bb = QuantileHGB(alpha=0.10, max_iter=30, seed=31).fit(tr)
+    cb_unc = bb.predict_units(cal_unc)
+    cb_all = bb.predict_units(cal_all)
+    _, be = compute_causal_stage_bins(cb_all.cycles, n_bins=3)
+    st_unc, _ = compute_causal_stage_bins(cb_unc.stage_proxy, bin_edges=be, n_bins=3)
+    st_all, _ = compute_causal_stage_bins(cb_all.stage_proxy, bin_edges=be, n_bins=3)
+    ql, qh, q1 = calibrate_dr_survunit_stage_cp(cal_c, cb_unc, cb_all, st_unc, st_all, alpha=0.10, n_folds=5)
+    assert all(np.isfinite(v) for v in list(ql.values()) + list(qh.values()) + list(q1.values()))
+    tau_cal, p_tail = compute_tail_positivity_rate(cal_c, np.array([u.total_life for u in te]), eta=0.10)
+    assert tau_cal > 0 and 0.0 <= p_tail <= 1.0
+
+
+def test_partial_observability_kobs_prevents_small_sample_degeneracy_and_renewal_rate():
+    """Verify K_obs(lambda) prevents day-1 degeneracy when K_u < 19 at alpha_risk=0.05 and computes CR_100."""
+    from survunit_core import CensoredUnitRecord, _truncate_unit
+    rng = np.random.default_rng(77)
+    units = _make_synthetic_fleet(45, seed=77)
+    cal_u, te_u = units[:30], units[30:]
+    # Heavy censoring leaving only K_u ~ 12 (< 19 where 1/(K_u+1) > 0.05!)
+    cal_c = apply_industrial_censoring(cal_u, target_censor_rate=0.60, seed=77)
+    k_u = sum(cu.event for cu in cal_c)
+    assert k_u < 19
+    ruls_map = {cu.base.unit_id: cu.base.rul for cu in cal_c if cu.event == 1}
+    lbs_map = {cu.base.unit_id: (cu.base.rul if cu.event == 1 else cu.truncated_record.rul) for cu in cal_c}
+    # Oracle lower bound = true RUL: DR-CRC with K_obs(lambda) should pick lambda close to lead_time=10, NOT max_lb!
+    lam_dr = calibrate_dr_survunit_crc(cal_c, ruls_map, lbs_map, alpha_risk=0.05, lead_time=10.0)
+    max_lb = max(float(np.max(v)) for v in lbs_map.values())
+    assert lam_dr < 0.5 * max_lb, f"DR-CRC collapsed to degenerate max_lb ({lam_dr:.1f} vs {max_lb:.1f})"
+    mr = evaluate_maintenance_fleet([u.rul for u in te_u], [u.rul for u in te_u], lam_dr, lead_time=10.0)
+    assert mr.failure_rate == 0.0 and mr.cost_rate_100 > 0.0 and mr.mean_useful_cycles > 20.0
