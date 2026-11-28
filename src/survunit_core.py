@@ -107,6 +107,59 @@ def apply_industrial_censoring(
         pc1 = PCA(n_components=1).fit_transform(Zs)[:, 0] if Zs.shape[1] >= 1 and len(units) >= 3 else Zs[:, 0]
         pc1 = pc1 / max(float(np.std(pc1)), 1e-6)
         z_mult = np.exp(-1.25 * np.clip(pc1, -2.0, 2.0))
+    elif mechanism == "dynamic_health_car":
+        # Genuine Coarsening-at-Random (CAR / Sequential Ignorability) dynamic censoring:
+        # Censoring hazard lambda_C(t | F_{t^-}) increases with strictly causal observable online
+        # health degradation u.hi[t] and operating regime Z_k (condition-based early pull-off).
+        Z = np.vstack([u.cond_vec for u in units])
+        Zs = np.clip(StandardScaler().fit_transform(Z), -3.0, 3.0)
+        z_pc = PCA(n_components=1).fit_transform(Zs)[:, 0] if Zs.shape[1] >= 1 and len(units) >= 3 else Zs[:, 0]
+        z_pc = z_pc / max(float(np.std(z_pc)), 1e-6)
+        all_hi = np.concatenate([u.hi for u in units])
+        hi_mu, hi_sd = float(np.mean(all_hi)), max(float(np.std(all_hi)), 1e-6)
+        corrs = [
+            float(np.corrcoef(np.arange(len(u.hi)), u.hi)[0, 1])
+            for u in units
+            if len(u.hi) > 5 and float(np.std(u.hi)) > 1e-9
+        ]
+        sign = -1.0 if (len(corrs) > 0 and float(np.mean(corrs)) < 0.0) else 1.0
+        risk_seqs = [
+            np.exp(np.clip(1.25 * (sign * (u.hi - hi_mu) / hi_sd) + 0.65 * z_pc[i], -3.0, 3.0))
+            for i, u in enumerate(units)
+        ]
+        exp_u = rng.exponential(1.0, size=n)
+
+        def _sim_car(base_lam: float) -> np.ndarray:
+            cs = np.empty(n, dtype=np.float64)
+            for i, (r_t, eu) in enumerate(zip(risk_seqs, exp_u)):
+                cum_h = np.cumsum(base_lam * r_t)
+                cum_h[:min_obs_cycles] = 0.0
+                hit = np.where(cum_h >= eu)[0]
+                cs[i] = float(hit[0] + 1) if len(hit) > 0 else float("inf")
+            return cs
+
+        lo_l, hi_l = 1e-6, 0.5
+        for _ in range(40):
+            mid = 0.5 * (lo_l + hi_l)
+            if float(np.mean(_sim_car(mid) < lifetimes)) < target_censor_rate:
+                lo_l = mid
+            else:
+                hi_l = mid
+        c_final = _sim_car(0.5 * (lo_l + hi_l))
+        out_car: List[CensoredUnitRecord] = []
+        for u, c_k, e_k in zip(units, c_final, lifetimes):
+            is_event = 1 if e_k <= c_k else 0
+            t_obs = int(e_k) if is_event == 1 else int(min(e_k - 1, max(min_obs_cycles, c_k)))
+            out_car.append(
+                CensoredUnitRecord(
+                    base=u,
+                    observed_duration=float(t_obs),
+                    event=is_event,
+                    censor_time=float(c_k),
+                    truncated_record=_truncate_unit(u, t_obs),
+                )
+            )
+        return out_car
     elif mechanism == "informative_state":
         # Assumption 2 stress test: state-dependent (informative) censoring where faster-degrading /
         # shorter-life trajectories trigger earlier preventive pull-off (violates C _|_ E | Z!)
@@ -296,6 +349,108 @@ class CoxCensoringModel:
         valid = idx >= 0
         out[valid] = G_right[np.arange(len(t))[valid], idx[valid]]
         return out
+
+
+class DynamicCoxCensoringModel:
+    """Time-varying F_{u^-}-predictable L2-regularized Cox PH model for CAR censoring.
+
+    Models dLambda_C(t_j | F_{t_j^-}) = dLambda_0(t_j) * exp(beta^T Phi_k(t_j)),
+    where Phi_k(t_j) combines compact PCA-compressed static operating covariates Z_k
+    and strictly causal online health indicators observed up to cycle t_j (zero future leakage).
+    Produces an exact product-limit survival table G_r(t_j | F_{t_j^-}) preserving Lemma 1 telescoping.
+    """
+
+    def __init__(self, l2_reg: float = 4.0, max_z_pcs: int = 1):
+        self.l2_reg = l2_reg
+        self.max_z_pcs = max_z_pcs
+        self.z_scaler = StandardScaler()
+        self.f_scaler = StandardScaler()
+        self.z_pca: Optional[PCA] = None
+        self.beta: Optional[np.ndarray] = None
+        self.c_times: np.ndarray = np.array([])
+        self.base_dh: np.ndarray = np.array([])
+
+    def _transform_z(self, Z: np.ndarray, fit: bool = False) -> np.ndarray:
+        Z_arr = np.asarray(Z, dtype=np.float64)
+        if fit:
+            Zs = np.clip(self.z_scaler.fit_transform(Z_arr), -4.0, 4.0)
+            nc = min(self.max_z_pcs, Zs.shape[1], max(1, len(Z_arr) // 10))
+            if Zs.shape[1] > nc:
+                self.z_pca = PCA(n_components=nc).fit(Zs)
+                return np.clip(self.z_pca.transform(Zs), -4.0, 4.0)
+            self.z_pca = None
+            return Zs
+        Zs = np.clip(self.z_scaler.transform(Z_arr), -4.0, 4.0)
+        return np.clip(self.z_pca.transform(Zs), -4.0, 4.0) if self.z_pca is not None else Zs
+
+    def fit(
+        self,
+        durations: np.ndarray,
+        events: np.ndarray,
+        dyn_seqs: List[np.ndarray],
+        Z: np.ndarray,
+    ) -> "DynamicCoxCensoringModel":
+        T = np.asarray(durations, dtype=np.float64)
+        c_ind = 1 - np.asarray(events, dtype=np.int64)
+        Zp = self._transform_z(Z, fit=True)
+        all_f = np.vstack(dyn_seqs)
+        self.f_scaler.fit(all_f)
+        uniq_c = np.unique(T[c_ind == 1])
+        self.c_times = uniq_c
+        p_tot = Zp.shape[1] + all_f.shape[1]
+        if len(uniq_c) < 2 or int(c_ind.sum()) < 3:
+            self.beta = np.zeros(p_tot, dtype=np.float64)
+            self.base_dh = np.zeros(len(uniq_c), dtype=np.float64)
+            return self
+
+        f_scaled = [np.clip(self.f_scaler.transform(fs), -4.0, 4.0) for fs in dyn_seqs]
+        risk_mats, d_masks = [], []
+        for t_j in uniq_c:
+            idx_r = np.where(T >= t_j)[0]
+            tj_idx = int(max(t_j - 1, 0))
+            F_dyn = np.vstack([f_scaled[k][min(tj_idx, len(f_scaled[k]) - 1)] for k in idx_r])
+            risk_mats.append(np.hstack([Zp[idx_r], F_dyn]))
+            d_masks.append((T[idx_r] == t_j) & (c_ind[idx_r] == 1))
+
+        n_cens = max(int(c_ind.sum()), 1)
+        n = max(len(T), 1)
+
+        def neg_pl_and_grad(b: np.ndarray) -> Tuple[float, np.ndarray]:
+            ll = 0.0
+            grad = np.zeros_like(b)
+            for Phi, dm in zip(risk_mats, d_masks):
+                eta = np.clip(Phi @ b, -10.0, 10.0)
+                e = np.exp(eta)
+                se = float(e.sum()) + 1e-12
+                dj = int(dm.sum())
+                ll += float(eta[dm].sum()) - dj * np.log(se)
+                grad += Phi[dm].sum(axis=0) - dj * ((e[:, None] * Phi).sum(axis=0) / se)
+            loss = -ll / n_cens + 0.5 * self.l2_reg * float(np.dot(b, b)) / n
+            g = -grad / n_cens + self.l2_reg * b / n
+            return loss, g
+
+        res = minimize(neg_pl_and_grad, np.zeros(p_tot, dtype=np.float64), jac=True, method="BFGS", options={"maxiter": 60})
+        self.beta = res.x
+        dh = []
+        for Phi, dm in zip(risk_mats, d_masks):
+            e = np.exp(np.clip(Phi @ self.beta, -10.0, 10.0))
+            dh.append(float(dm.sum()) / max(float(e.sum()), 1e-12))
+        self.base_dh = np.asarray(dh, dtype=np.float64)
+        return self
+
+    def censoring_table(self, dyn_seqs: List[np.ndarray], Z: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        M, N = len(self.c_times), len(Z)
+        if M == 0:
+            return self.c_times, np.ones((N, 0), dtype=np.float64)
+        Zp = self._transform_z(Z, fit=False)
+        f_scaled = [np.clip(self.f_scaler.transform(fs), -4.0, 4.0) for fs in dyn_seqs]
+        dh_mat = np.zeros((N, M), dtype=np.float64)
+        for j, t_j in enumerate(self.c_times):
+            tj_idx = int(max(t_j - 1, 0))
+            F_dyn = np.vstack([f_scaled[k][min(tj_idx, len(f_scaled[k]) - 1)] for k in range(N)])
+            mult = np.exp(np.clip(np.hstack([Zp, F_dyn]) @ self.beta, -10.0, 10.0))
+            dh_mat[:, j] = np.minimum(mult * self.base_dh[j], 0.95)
+        return self.c_times, np.cumprod(1.0 - dh_mat, axis=1)
 
 
 @dataclass
@@ -522,16 +677,18 @@ def _precompute_dr_kernel_context(
     Z = np.vstack([cu.truncated_record.cond_vec for cu in cal_cens])
 
     unit_rows = {}
+    dyn_seqs_all = []
     for k, cu in enumerate(cal_cens):
         uid = cu.base.unit_id
         m = cb_all.unit_ids == uid
-        unit_rows[k] = (
-            cb_all.cycles[m],
-            cb_all.y_point[m],
-            cb_all.q_hi_2s[m] - cb_all.q_lo_2s[m],
-            cb_all.q_hi_2s[m],
-            cal_stages_all[m] if cal_stages_all is not None else np.zeros(int(np.sum(m)), dtype=np.int64),
-        )
+        cyc_k = cb_all.cycles[m]
+        yp_k = cb_all.y_point[m]
+        wid_k = cb_all.q_hi_2s[m] - cb_all.q_lo_2s[m]
+        qh_k = cb_all.q_hi_2s[m]
+        st_k = cal_stages_all[m] if cal_stages_all is not None else np.zeros(int(np.sum(m)), dtype=np.int64)
+        unit_rows[k] = (cyc_k, yp_k, wid_k, qh_k, st_k)
+        hi_k = cu.truncated_record.hi[: len(cyc_k)] if len(cu.truncated_record.hi) >= len(cyc_k) else np.zeros(len(cyc_k))
+        dyn_seqs_all.append(np.column_stack([hi_k, yp_k]))
 
     has_censoring = int(np.sum(D == 0)) > 0
     if not has_censoring:
@@ -553,7 +710,13 @@ def _precompute_dr_kernel_context(
         Zs_tr = np.clip(scaler_z.transform(Z_tr), -4.0, 4.0)
         Zs_va = np.clip(scaler_z.transform(Z_va), -4.0, 4.0)
 
-        if censoring_model == "cox" and len(T_tr) >= 12 and int((1 - D_tr).sum()) >= 3:
+        if censoring_model == "dyn_cox" and len(T_tr) >= 12 and int((1 - D_tr).sum()) >= 3:
+            dcox = DynamicCoxCensoringModel(l2_reg=4.0, max_z_pcs=1).fit(
+                T_tr, D_tr, [dyn_seqs_all[int(i)] for i in tr_idx], Z_tr
+            )
+            c_times, G_r_tr = dcox.censoring_table([dyn_seqs_all[int(i)] for i in tr_idx], Z_tr)
+            _, G_r_va = dcox.censoring_table([dyn_seqs_all[int(i)] for i in val_idx], Z_va)
+        elif censoring_model == "cox" and len(T_tr) >= 12 and int((1 - D_tr).sum()) >= 3:
             cox = CoxCensoringModel(l2_reg=2.0, max_components=3).fit(T_tr, D_tr, Z_tr)
             c_times, G_r_tr = cox.censoring_table(Z_tr)
             _, G_r_va = cox.censoring_table(Z_va)
@@ -1210,9 +1373,9 @@ def calibrate_dr_survunit_crc(
                 psi_all[val_idx] = martingale_aipcw_unit_values(T_va, D_va, L_obs[val_idx], m_va, c_times, G_r_va, eta=eta)
             r_raw[gi] = float(np.mean(psi_all))
 
-    # Antitonic PAV projection + monotone partial-observability finite-sample cushion
+    # Antitonic PAV projection + full-fleet exchangeability cushion (all K units retained via AIPCW)
     r_iso = IsotonicRegression(increasing=False, y_min=0.0, y_max=1.0).fit_transform(np.arange(len(grid)), r_raw)
-    r_upper = (r_iso * k_obs_arr + 1.0) / (k_obs_arr + 1.0)
+    r_upper = (r_iso * float(K) + 1.0) / (float(K) + 1.0)
     feasible = np.where(r_upper <= alpha_risk)[0]
     if len(feasible) > 0:
         return float(grid[int(feasible[0])])
