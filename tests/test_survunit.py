@@ -296,3 +296,34 @@ def test_partial_observability_kobs_prevents_small_sample_degeneracy_and_renewal
     assert lam_dr < 0.5 * max_lb, f"DR-CRC collapsed to degenerate max_lb ({lam_dr:.1f} vs {max_lb:.1f})"
     mr = evaluate_maintenance_fleet([u.rul for u in te_u], [u.rul for u in te_u], lam_dr, lead_time=10.0)
     assert mr.failure_rate == 0.0 and mr.cost_rate_100 > 0.0 and mr.mean_useful_cycles > 20.0
+
+
+def test_dynamic_car_cox_censoring_and_telescoping():
+    """Verify DynamicCoxCensoringModel under CAR health-triggered censoring preserves exact telescoping & calibration."""
+    from survunit_core import DynamicCoxCensoringModel, calibrate_dr_survunit_stage_cp, compute_causal_stage_bins
+    units = _make_synthetic_fleet(90, seed=55)
+    tr, cal, te = units[:35], units[35:70], units[70:]
+    cal_c = apply_industrial_censoring(cal, target_censor_rate=0.50, mechanism="dynamic_health_car", seed=55)
+    T = np.array([cu.observed_duration for cu in cal_c], dtype=np.float64)
+    D = np.array([cu.event for cu in cal_c], dtype=np.int64)
+    Z = np.vstack([cu.truncated_record.cond_vec for cu in cal_c])
+    assert 0.30 <= float(np.mean(D == 0)) <= 0.70
+
+    dyn_seqs = [np.column_stack([cu.truncated_record.hi, cu.truncated_record.cycles / max(float(np.max(T)), 1.0)]) for cu in cal_c]
+    dcox = DynamicCoxCensoringModel(l2_reg=4.0, max_z_pcs=1).fit(T, D, dyn_seqs, Z)
+    c_times, G_r = dcox.censoring_table(dyn_seqs, Z)
+    assert len(c_times) > 0 and G_r.shape == (len(cal_c), len(c_times))
+    psi_one = martingale_aipcw_unit_values(T, D, np.ones((len(T), 1)), np.ones((len(T), len(c_times), 1)), c_times, G_r, eta=0.10)
+    assert float(np.max(np.abs(psi_one - 1.0))) < 1e-12
+
+    cal_unc = [cu.base for cu in cal_c if cu.event == 1]
+    bb = QuantileHGB(alpha=0.10, max_iter=30, seed=55).fit(tr)
+    cb_unc = bb.predict_units(cal_unc)
+    cb_all = bb.predict_units([cu.truncated_record for cu in cal_c])
+    _, be = compute_causal_stage_bins(cb_all.cycles, n_bins=3)
+    st_unc, _ = compute_causal_stage_bins(cb_unc.stage_proxy, bin_edges=be, n_bins=3)
+    st_all, _ = compute_causal_stage_bins(cb_all.stage_proxy, bin_edges=be, n_bins=3)
+    ql, qh, q1 = calibrate_dr_survunit_stage_cp(
+        cal_c, cb_unc, cb_all, st_unc, st_all, alpha=0.10, censoring_model="dyn_cox", n_folds=5
+    )
+    assert all(np.isfinite(v) for v in list(ql.values()) + list(qh.values()) + list(q1.values()))
