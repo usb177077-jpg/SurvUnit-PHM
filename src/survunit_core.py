@@ -31,6 +31,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 from scipy.optimize import minimize
 from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
 from sklearn.isotonic import IsotonicRegression
 from sklearn.preprocessing import StandardScaler
 
@@ -99,6 +100,18 @@ def apply_industrial_censoring(
         Zs = StandardScaler().fit_transform(Z)
         z_score = Zs.mean(axis=1)
         z_mult = np.exp(-0.45 * np.clip(z_score, -2.0, 2.0))
+    elif mechanism == "strong_covariate":
+        # Strong operating-regime-dependent censoring driven by leading covariate PC1
+        Z = np.vstack([u.cond_vec for u in units])
+        Zs = StandardScaler().fit_transform(Z)
+        pc1 = PCA(n_components=1).fit_transform(Zs)[:, 0] if Zs.shape[1] >= 1 and len(units) >= 3 else Zs[:, 0]
+        pc1 = pc1 / max(float(np.std(pc1)), 1e-6)
+        z_mult = np.exp(-1.25 * np.clip(pc1, -2.0, 2.0))
+    elif mechanism == "informative_state":
+        # Assumption 2 stress test: state-dependent (informative) censoring where faster-degrading /
+        # shorter-life trajectories trigger earlier preventive pull-off (violates C _|_ E | Z!)
+        l_std = (lifetimes - np.mean(lifetimes)) / max(float(np.std(lifetimes)), 1e-6)
+        z_mult = np.exp(0.65 * np.clip(l_std, -2.0, 2.0))
     else:
         z_mult = np.ones(n, dtype=np.float64)
 
@@ -195,19 +208,41 @@ def km_censoring_table(T: np.ndarray, D: np.ndarray) -> Tuple[np.ndarray, np.nda
 
 
 class CoxCensoringModel:
-    """Semi-parametric L2-regularized Cox Proportional Hazards model for censoring C | Z."""
+    """Semi-parametric L2-regularized Cox Proportional Hazards model for censoring C | Z.
 
-    def __init__(self, l2_reg: float = 1.0):
+    Automatically compresses high-dimensional covariates via PCA (max_components <= 3)
+    on small calibration fleets (n < 150) to prevent overfitting partial likelihood weights.
+    """
+
+    def __init__(self, l2_reg: float = 1.0, max_components: Optional[int] = 3):
         self.l2_reg = l2_reg
+        self.max_components = max_components
         self.scaler = StandardScaler()
+        self.pca: Optional[PCA] = None
         self.beta: Optional[np.ndarray] = None
         self.c_times: np.ndarray = np.array([])
         self.base_dh: np.ndarray = np.array([])
 
+    def _transform_z(self, Z: np.ndarray, fit: bool = False) -> np.ndarray:
+        Z_arr = np.asarray(Z, dtype=np.float64)
+        if fit:
+            Zs = np.clip(self.scaler.fit_transform(Z_arr), -5.0, 5.0)
+            n, p = Zs.shape
+            if self.max_components is not None and p > self.max_components and n < 150:
+                nc = min(self.max_components, p, max(1, n // 8))
+                self.pca = PCA(n_components=nc).fit(Zs)
+                return np.clip(self.pca.transform(Zs), -5.0, 5.0)
+            self.pca = None
+            return Zs
+        Zs = np.clip(self.scaler.transform(Z_arr), -5.0, 5.0)
+        if self.pca is not None:
+            return np.clip(self.pca.transform(Zs), -5.0, 5.0)
+        return Zs
+
     def fit(self, durations: np.ndarray, events: np.ndarray, Z: np.ndarray) -> "CoxCensoringModel":
         T = np.asarray(durations, dtype=np.float64)
         c_ind = 1 - np.asarray(events, dtype=np.int64)
-        Zs = np.clip(self.scaler.fit_transform(np.asarray(Z, dtype=np.float64)), -5.0, 5.0)
+        Zs = self._transform_z(Z, fit=True)
         n, p = Zs.shape
         if int(c_ind.sum()) < 3:
             self.beta = np.zeros(p, dtype=np.float64)
@@ -242,7 +277,7 @@ class CoxCensoringModel:
 
     def censoring_table(self, Z: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Returns (c_times, G_right_mat [N, M]) using product-limit survival for exact telescoping."""
-        Zs = np.clip(self.scaler.transform(np.asarray(Z, dtype=np.float64)), -5.0, 5.0)
+        Zs = self._transform_z(Z, fit=False)
         M = len(self.c_times)
         if M == 0:
             return self.c_times, np.ones((len(Zs), 0), dtype=np.float64)
@@ -403,6 +438,69 @@ def _fit_censoring_table(
     return km_censoring_table(T, D)
 
 
+def compute_tail_positivity_rate(
+    cal_cens: List[CensoredUnitRecord],
+    test_lifetimes: np.ndarray,
+    eta: float = 0.10,
+) -> Tuple[float, float]:
+    """Compute empirical identifiable horizon tau_cal = sup{u : G_hat(u) >= eta} and tail exceedance P(E_test > tau_cal)."""
+    T = np.array([cu.observed_duration for cu in cal_cens], dtype=np.float64)
+    D = np.array([cu.event for cu in cal_cens], dtype=np.int64)
+    c_times, G_r = km_censoring_table(T, D)
+    if len(c_times) == 0:
+        return float("inf"), 0.0
+    valid = c_times[G_r[0] >= float(eta)]
+    tau_cal = float(valid[-1]) if len(valid) > 0 else float(c_times[0])
+    return tau_cal, float(np.mean(np.asarray(test_lifetimes, dtype=np.float64) > tau_cal))
+
+
+def calibrate_csa_cutoff(
+    cal_cens: List[CensoredUnitRecord],
+    cb_unc,
+    alpha: float = 0.10,
+    cutoff_quantile: float = 0.35,
+) -> Tuple[float, float]:
+    """Adaptation of Candes, Lei & Ren (2023) CSA fixed-cutoff weighted conformal baseline.
+
+    Selects calibration cutoff c0 = quantile(C_k, cutoff_quantile) and retains only units with
+    T_k >= c0 (or uncensored with C_k >= c0) weighted by 1 / P(C >= c0 | Z_k).
+    """
+    c_times_all = np.array([cu.censor_time for cu in cal_cens if np.isfinite(cu.censor_time)], dtype=np.float64)
+    if len(c_times_all) == 0:
+        s_sym = np.maximum(cb_unc.q_lo_2s - cb_unc.y_true, cb_unc.y_true - cb_unc.q_hi_2s)
+        s_1s = cb_unc.q_lo_1s - cb_unc.y_true
+        u_eq = {u: 1.0 for u in np.unique(cb_unc.unit_ids)}
+        return (
+            calibrate_ipcw_unit_cp(s_sym, cb_unc.unit_ids, u_eq, alpha, finite_fallback=True),
+            calibrate_ipcw_unit_cp(s_1s, cb_unc.unit_ids, u_eq, alpha, finite_fallback=True),
+        )
+    c0 = float(np.quantile(c_times_all, cutoff_quantile))
+    keep_uids = {cu.base.unit_id for cu in cal_cens if cu.event == 1 and cu.censor_time >= c0}
+    if len(keep_uids) < 4:
+        keep_uids = {cu.base.unit_id for cu in cal_cens if cu.event == 1}
+    m = np.isin(cb_unc.unit_ids, list(keep_uids))
+    s_sym = np.maximum(cb_unc.q_lo_2s[m] - cb_unc.y_true[m], cb_unc.y_true[m] - cb_unc.q_hi_2s[m])
+    s_1s = cb_unc.q_lo_1s[m] - cb_unc.y_true[m]
+    wmap, _, _ = compute_unit_ipcw_weights(cal_cens, eta_floor=0.10)
+    return (
+        calibrate_ipcw_unit_cp(s_sym, cb_unc.unit_ids[m], wmap, alpha, finite_fallback=True),
+        calibrate_ipcw_unit_cp(s_1s, cb_unc.unit_ids[m], wmap, alpha, finite_fallback=True),
+    )
+
+
+def _make_stratified_folds(T: np.ndarray, D: np.ndarray, n_folds: int = 5) -> np.ndarray:
+    """Deterministic stratified V-fold unit assignment balanced by event indicator and duration."""
+    K = len(T)
+    V = min(int(n_folds), max(2, int(np.sum(D == 1))))
+    fold_ids = np.zeros(K, dtype=np.int64)
+    for ev_val in (0, 1):
+        ev_idx = np.where(D == ev_val)[0]
+        ev_idx = ev_idx[np.argsort(T[ev_idx], kind="mergesort")]
+        for pos, idx_k in enumerate(ev_idx):
+            fold_ids[idx_k] = pos % V
+    return fold_ids
+
+
 def _precompute_dr_kernel_context(
     cal_cens: List[CensoredUnitRecord],
     cb_all,
@@ -410,21 +508,18 @@ def _precompute_dr_kernel_context(
     eta: float = 0.10,
     censoring_model: str = "km",
     rul_cap: Optional[float] = None,
+    n_folds: int = 5,
 ) -> Dict:
-    """Precompute full-fleet censoring survival and F_{t_j^-}-predictable LOUO kernels ONCE per fold.
+    """Precompute STRICT V-fold cross-fitted nuisance context for BOTH G_hat^{(-v)} and m_hat^{(-v)}.
 
-    Every feature used inside the LOUO kernel at censoring time t_j is strictly F_{t_j^-}-predictable
-    and computed identically for all at-risk units (both Delta_k=1 and Delta_k=0), preserving the
-    exact zero-mean martingale property of Theorem 3 with zero left-truncation distortion.
+    For every fold v in {0..V-1}, ALL nuisance estimators—censoring survival G_hat^{(-v)} (KM or
+    PCA-compressed Cox PH), scalers, RBF bandwidths, and donor weights—are fitted strictly on
+    out-of-fold units I_{-v}, guaranteeing exact Theorem 3 independence with held-out units I_v.
     """
     K = len(cal_cens)
     T = np.array([cu.observed_duration for cu in cal_cens], dtype=np.float64)
     D = np.array([cu.event for cu in cal_cens], dtype=np.int64)
     Z = np.vstack([cu.truncated_record.cond_vec for cu in cal_cens])
-    Zs = StandardScaler().fit_transform(Z)
-
-    c_times, G_r = _fit_censoring_table(T, D, Z, censoring_model=censoring_model)
-    M = len(c_times)
 
     unit_rows = {}
     for k, cu in enumerate(cal_cens):
@@ -438,63 +533,111 @@ def _precompute_dr_kernel_context(
             cal_stages_all[m] if cal_stages_all is not None else np.zeros(int(np.sum(m)), dtype=np.int64),
         )
 
-    g_unc_w = np.ones(K, dtype=np.float64)
-    if M > 0:
-        G_r_safe = np.maximum(G_r, float(eta))
-        for k in range(K):
-            j_end = int(np.searchsorted(c_times, T[k], side="left"))
-            g_tk = float(G_r_safe[k, j_end - 1]) if j_end > 0 else 1.0
-            g_unc_w[k] = 1.0 / g_tk
+    has_censoring = int(np.sum(D == 0)) > 0
+    if not has_censoring:
+        return {"K": K, "T": T, "D": D, "has_censoring": False, "unit_rows": unit_rows, "folds": []}
 
-    unc_mask = (D == 1)
-    weights_per_j = []
-    donors_per_j = []
-    for j, t_j in enumerate(c_times):
-        feats = np.zeros((K, 3), dtype=np.float64)
-        for k in range(K):
-            cyc, yp, wid, qh, _ = unit_rows[k]
-            obs_m = cyc <= t_j
-            if np.any(obs_m):
-                feats[k, 0] = yp[obs_m][-1]
-                feats[k, 1] = wid[obs_m][-1]
-                y_min = np.maximum(t_j - cyc[obs_m], 0.0)
-                if rul_cap is not None:
-                    y_min = np.minimum(y_min, float(rul_cap))
-                feats[k, 2] = float(np.mean(np.maximum(y_min - qh[obs_m], 0.0)))
-        at_risk = T >= t_j
-        if int(np.sum(at_risk)) >= 2:
-            mu = feats[at_risk].mean(axis=0)
-            sd = np.maximum(feats[at_risk].std(axis=0), 1e-6)
-            fn = np.clip((feats - mu) / sd, -4.0, 4.0)
+    fold_ids = _make_stratified_folds(T, D, n_folds=n_folds)
+    V = int(np.max(fold_ids)) + 1
+    folds = []
+
+    for v in range(V):
+        val_idx = np.where(fold_ids == v)[0]
+        tr_idx = np.where(fold_ids != v)[0]
+        if len(val_idx) == 0 or len(tr_idx) == 0:
+            continue
+        T_tr, D_tr, Z_tr = T[tr_idx], D[tr_idx], Z[tr_idx]
+        T_va, D_va, Z_va = T[val_idx], D[val_idx], Z[val_idx]
+
+        scaler_z = StandardScaler().fit(Z_tr)
+        Zs_tr = np.clip(scaler_z.transform(Z_tr), -4.0, 4.0)
+        Zs_va = np.clip(scaler_z.transform(Z_va), -4.0, 4.0)
+
+        if censoring_model == "cox" and len(T_tr) >= 12 and int((1 - D_tr).sum()) >= 3:
+            cox = CoxCensoringModel(l2_reg=2.0, max_components=3).fit(T_tr, D_tr, Z_tr)
+            c_times, G_r_tr = cox.censoring_table(Z_tr)
+            _, G_r_va = cox.censoring_table(Z_va)
         else:
-            fn = np.zeros_like(feats)
-        F_joint = np.hstack([Zs, fn])
-        d2 = np.sum((F_joint[:, None, :] - F_joint[None, :, :]) ** 2, axis=2)
-        pos_d2 = d2[d2 > 0]
-        bw = max(float(np.median(pos_d2)) if len(pos_d2) > 0 else 1.0, 1.0)
-        Kj = np.exp(-0.5 * d2 / bw)
-        np.fill_diagonal(Kj, 0.0)  # strict leave-one-unit-out cross-fitting!
+            c_times, G_r_tr = km_censoring_table(T_tr, D_tr)
+            G_r_va = (
+                np.broadcast_to(G_r_tr[0:1, :], (len(val_idx), len(c_times))).copy()
+                if len(c_times) > 0
+                else np.ones((len(val_idx), 0), dtype=np.float64)
+            )
 
-        donors = unc_mask & (T > t_j)
-        if int(donors.sum()) < 3:
-            unc_idx = np.where(unc_mask)[0]
-            if len(unc_idx) > 0:
-                top = unc_idx[np.argsort(T[unc_idx])[-min(3, len(unc_idx)):]]
-                donors = np.zeros(K, dtype=bool)
-                donors[top] = True
-        Wj = Kj[:, donors] * g_unc_w[None, donors]
-        Ws = Wj.sum(axis=1, keepdims=True)
-        zr = Ws[:, 0] < 1e-12
-        if np.any(zr):
-            Wj[zr] = g_unc_w[None, donors]
-            Ws = Wj.sum(axis=1, keepdims=True)
-        weights_per_j.append(Wj / Ws)
-        donors_per_j.append(donors)
+        M = len(c_times)
+        if M == 0:
+            folds.append({
+                "val_idx": val_idx, "tr_idx": tr_idx, "c_times": c_times,
+                "G_r_va": G_r_va, "weights_per_j": [], "donors_orig_per_j": [],
+            })
+            continue
 
-    return {
-        "K": K, "T": T, "D": D, "c_times": c_times, "G_r": G_r, "M": M,
-        "unit_rows": unit_rows, "weights_per_j": weights_per_j, "donors_per_j": donors_per_j,
-    }
+        G_r_tr_safe = np.maximum(G_r_tr, float(eta))
+        g_tr_w = np.ones(len(tr_idx), dtype=np.float64)
+        for pi in range(len(tr_idx)):
+            je = int(np.searchsorted(c_times, T_tr[pi], side="left"))
+            g_tr_w[pi] = 1.0 / (float(G_r_tr_safe[pi, je - 1]) if je > 0 else 1.0)
+
+        unc_tr = (D_tr == 1)
+        weights_per_j = []
+        donors_orig_per_j = []
+        for j, t_j in enumerate(c_times):
+            def _live_feats(idxs: np.ndarray) -> np.ndarray:
+                f = np.zeros((len(idxs), 3), dtype=np.float64)
+                for pi, k_orig in enumerate(idxs):
+                    cyc, yp, wid, qh, _ = unit_rows[int(k_orig)]
+                    om = cyc <= t_j
+                    if np.any(om):
+                        f[pi, 0] = yp[om][-1]
+                        f[pi, 1] = wid[om][-1]
+                        ymin = np.maximum(t_j - cyc[om], 0.0)
+                        if rul_cap is not None:
+                            ymin = np.minimum(ymin, float(rul_cap))
+                        f[pi, 2] = float(np.mean(np.maximum(ymin - qh[om], 0.0)))
+                return f
+
+            f_tr = _live_feats(tr_idx)
+            f_va = _live_feats(val_idx)
+            ar_tr = T_tr >= t_j
+            if int(ar_tr.sum()) >= 2:
+                mu = f_tr[ar_tr].mean(axis=0)
+                sd = np.maximum(f_tr[ar_tr].std(axis=0), 1e-6)
+                fn_tr = np.clip((f_tr - mu) / sd, -4.0, 4.0)
+                fn_va = np.clip((f_va - mu) / sd, -4.0, 4.0)
+            else:
+                fn_tr, fn_va = np.zeros_like(f_tr), np.zeros_like(f_va)
+
+            Ft_tr = np.hstack([Zs_tr, fn_tr])
+            Ft_va = np.hstack([Zs_va, fn_va])
+            d2_tr = np.sum((Ft_tr[:, None, :] - Ft_tr[None, :, :]) ** 2, axis=2)
+            pos_d2 = d2_tr[d2_tr > 0]
+            bw = max(float(np.median(pos_d2)) if len(pos_d2) > 0 else 1.0, 1.0)
+            d2_vt = np.sum((Ft_va[:, None, :] - Ft_tr[None, :, :]) ** 2, axis=2)
+            K_vt = np.exp(-0.5 * d2_vt / bw)
+
+            donors_local = unc_tr & (T_tr > t_j)
+            if int(donors_local.sum()) < 3:
+                ui = np.where(unc_tr)[0]
+                if len(ui) > 0:
+                    top = ui[np.argsort(T_tr[ui])[-min(3, len(ui)):]]
+                    donors_local = np.zeros(len(tr_idx), dtype=bool)
+                    donors_local[top] = True
+            W_j = K_vt[:, donors_local] * g_tr_w[None, donors_local]
+            W_s = W_j.sum(axis=1, keepdims=True)
+            zr = W_s[:, 0] < 1e-12
+            if np.any(zr):
+                W_j[zr] = g_tr_w[None, donors_local]
+                W_s = W_j.sum(axis=1, keepdims=True)
+            weights_per_j.append(W_j / W_s)
+            donors_orig_per_j.append(tr_idx[donors_local])
+
+        folds.append({
+            "val_idx": val_idx, "tr_idx": tr_idx, "c_times": c_times,
+            "G_r_va": G_r_va, "weights_per_j": weights_per_j, "donors_orig_per_j": donors_orig_per_j,
+        })
+
+    return {"K": K, "T": T, "D": D, "has_censoring": True, "unit_rows": unit_rows, "folds": folds}
 
 
 def calibrate_dr_survunit_tail(
@@ -511,26 +654,27 @@ def calibrate_dr_survunit_tail(
     min_unc_units: int = 6,
     rul_cap: Optional[float] = None,
     two_sided: bool = True,
+    shrinkage_kappa: float = 12.0,
+    n_folds: int = 5,
     n_grid: int = 240,
     _ctx: Optional[Dict] = None,
     _f_glob_cache: Optional[Tuple[np.ndarray, np.ndarray]] = None,
 ) -> float:
-    """Cross-Fitted (Leave-One-Unit-Out) Exact Martingale AIPCW Conformal Quantile (DR-SurvUnit-CP).
+    """Strict V-Fold Cross-Fitted Exact Martingale AIPCW Conformal Quantile (DR-SurvUnit-CP).
 
     Combines:
-      1. Full-fleet censoring survival model G_hat (zero left-truncation distortion);
-      2. Strictly F_{t_j^-}-predictable LOUO kernel augmentation using static covariates Z_k and
-         live trajectory states (y_hat, width, capped deterministic excess);
-      3. Strictly F_{t_j^-}-predictable upper-tail deterministic bound Y_{k,t} >= min(t_j - t, R_max)
-         enforced identically across all at-risk units (both Delta_k=1 and Delta_k=0);
-      4. Full-fleet Ratio AIPCW stage estimator with empirical-Bayes shrinkage toward global DR CDF
-         and PAV isotonic monotone projection (L_inf contraction).
+      1. Strict V-fold cross-fitting for BOTH G_hat^{(-v)} and m_hat^{(-v)} (exact Theorem 3 independence);
+      2. F_{t_j^-}-predictable live trajectory kernel augmentation + exact prefix-suffix convex
+         upper-tail deterministic bound omega_k * min(m_hat, F^ub_{<=t_j}) + (1 - omega_k) * m_hat;
+      3. Full-fleet Ratio-AIPCW causal life-stage estimation with empirical-Bayes shrinkage
+         gamma_g = (K_{u,g} - 4)_+ / ((K_{u,g} - 4)_+ + kappa);
+      4. PAV isotonic L_inf-contractive projection onto monotone CDFs in [0, 1].
     """
     ctx = _ctx if _ctx is not None else _precompute_dr_kernel_context(
-        cal_cens, cb_all, cal_stages_all, eta=eta, censoring_model=censoring_model, rul_cap=rul_cap
+        cal_cens, cb_all, cal_stages_all, eta=eta, censoring_model=censoring_model,
+        rul_cap=rul_cap, n_folds=n_folds,
     )
-    K, T, D, c_times, G_r, M = ctx["K"], ctx["T"], ctx["D"], ctx["c_times"], ctx["G_r"], ctx["M"]
-    unit_rows, weights_per_j, donors_per_j = ctx["unit_rows"], ctx["weights_per_j"], ctx["donors_per_j"]
+    K, T, D, unit_rows = ctx["K"], ctx["T"], ctx["D"], ctx["unit_rows"]
 
     def _extract_scores(st_f: Optional[int]) -> Tuple[Dict[str, np.ndarray], np.ndarray]:
         sc: Dict[str, np.ndarray] = {}
@@ -586,38 +730,60 @@ def calibrate_dr_survunit_tail(
         for k, cu in enumerate(cal_cens):
             if cu.event == 1 and cu.base.unit_id in sc_dict:
                 U_obs[k] = (sc_dict[cu.base.unit_id][:, None] <= grid[None, :]).mean(axis=0)
-        if M == 0:
+        if not ctx["has_censoring"]:
             if is_stage:
                 return np.clip(U_obs.mean(axis=0) / max(float(A_ind.mean()), 1e-6), 0.0, 1.0)
             return U_obs.mean(axis=0)
 
-        m_num = np.zeros((K, M, Q), dtype=np.float64)
-        m_den = np.ones((K, M, 1), dtype=np.float64)
-        for j, t_j in enumerate(c_times):
-            donors = donors_per_j[j]
-            pred_u = weights_per_j[j] @ U_obs[donors]
-            if score_kind == "hi2":
-                # Strictly F_{t_j^-}-predictable upper-tail deterministic bound for ALL at-risk units
-                for k in range(K):
-                    if T[k] >= t_j:
-                        cyc, _, _, qh, st_k = unit_rows[k]
-                        obs_m = (cyc <= t_j) & (st_k == st_f) if is_stage else (cyc <= t_j)
-                        if np.any(obs_m):
-                            y_min = np.maximum(t_j - cyc[obs_m], 0.0)
-                            if rul_cap is not None:
-                                y_min = np.minimum(y_min, float(rul_cap))
-                            det_ub = ((y_min - qh[obs_m])[:, None] <= grid[None, :]).mean(axis=0)
-                            pred_u[k] = np.minimum(pred_u[k], det_ub)
-            m_num[:, j, :] = pred_u
-            if is_stage:
-                pred_a = weights_per_j[j] @ A_ind[donors, None]
-                pred_a[A_ind > 0.5, 0] = 1.0
-                m_den[:, j, :] = pred_a
+        psi_num = np.zeros((K, Q), dtype=np.float64)
+        psi_den = np.ones((K, 1), dtype=np.float64)
 
-        psi_num = martingale_aipcw_unit_values(T, D, U_obs, m_num, c_times, G_r, eta=eta)
+        for fd in ctx["folds"]:
+            val_idx = fd["val_idx"]
+            c_times = fd["c_times"]
+            G_r_va = fd["G_r_va"]
+            M = len(c_times)
+            if M == 0:
+                psi_num[val_idx] = U_obs[val_idx]
+                if is_stage:
+                    psi_den[val_idx, 0] = A_ind[val_idx]
+                continue
+
+            n_va = len(val_idx)
+            m_num = np.zeros((n_va, M, Q), dtype=np.float64)
+            m_den = np.ones((n_va, M, 1), dtype=np.float64)
+            T_va, D_va = T[val_idx], D[val_idx]
+
+            for j, t_j in enumerate(c_times):
+                donors_orig = fd["donors_orig_per_j"][j]
+                pred_u = fd["weights_per_j"][j] @ U_obs[donors_orig]
+                if score_kind == "hi2":
+                    # Exact F_{t_j^-}-predictable prefix-suffix constrained upper-tail bound
+                    for pi, k_orig in enumerate(val_idx):
+                        if T_va[pi] >= t_j:
+                            cyc, yp, _, qh, st_k = unit_rows[int(k_orig)]
+                            obs_m = (cyc <= t_j) & (st_k == st_f) if is_stage else (cyc <= t_j)
+                            if np.any(obs_m):
+                                y_min = np.maximum(t_j - cyc[obs_m], 0.0)
+                                if rul_cap is not None:
+                                    y_min = np.minimum(y_min, float(rul_cap))
+                                det_pref = ((y_min - qh[obs_m])[:, None] <= grid[None, :]).mean(axis=0)
+                                obs_all = cyc <= t_j
+                                y_now = float(yp[obs_all][-1]) if np.any(obs_all) else 1.0
+                                omega = min(1.0, float(t_j) / (float(t_j) + max(y_now, 1.0)))
+                                pred_u[pi] = omega * np.minimum(pred_u[pi], det_pref) + (1.0 - omega) * pred_u[pi]
+                m_num[:, j, :] = pred_u
+                if is_stage:
+                    pred_a = fd["weights_per_j"][j] @ A_ind[donors_orig, None]
+                    pred_a[A_ind[val_idx] > 0.5, 0] = 1.0
+                    m_den[:, j, :] = pred_a
+
+            psi_num[val_idx] = martingale_aipcw_unit_values(T_va, D_va, U_obs[val_idx], m_num, c_times, G_r_va, eta=eta)
+            if is_stage:
+                psi_den[val_idx] = martingale_aipcw_unit_values(T_va, D_va, A_ind[val_idx, None], m_den, c_times, G_r_va, eta=eta)
+
         num = np.mean(psi_num, axis=0)
         if is_stage:
-            psi_den = martingale_aipcw_unit_values(T, D, A_ind[:, None], m_den, c_times, G_r, eta=eta)
             den = max(float(np.mean(psi_den)), 0.05)
             f_raw = num / den
         else:
@@ -633,7 +799,7 @@ def calibrate_dr_survunit_tail(
         ku_st = len(st_sc)
         if ku_st >= min_unc_units:
             f_st = _compute_dr_cdf(st_sc, A_st, st_f=stage_filter)
-            gamma = (ku_st - 4.0) / (ku_st - 4.0 + 12.0)
+            gamma = (ku_st - 4.0) / (ku_st - 4.0 + max(float(shrinkage_kappa), 1e-6)) if shrinkage_kappa > 0 else 1.0
             f_use = gamma * f_st + (1.0 - gamma) * f_glob
         else:
             f_use = f_glob
@@ -660,22 +826,25 @@ def calibrate_dr_survunit_stage_cp(
     stage_adaptive: bool = True,
     min_unc_units: int = 6,
     rul_cap: Optional[float] = None,
+    shrinkage_kappa: float = 12.0,
+    n_folds: int = 5,
 ) -> Tuple[Dict[int, float], Dict[int, float], Dict[int, float]]:
     """Full DR-SurvUnit-CP calibrator returning stage maps (q_lo_map, q_hi_map, q_1s_map)."""
     ctx = _precompute_dr_kernel_context(
-        cal_cens, cb_all, cal_stages_all, eta=eta, censoring_model=censoring_model, rul_cap=rul_cap
+        cal_cens, cb_all, cal_stages_all, eta=eta, censoring_model=censoring_model,
+        rul_cap=rul_cap, n_folds=n_folds,
     )
     q_lo_glob = calibrate_dr_survunit_tail(
         cal_cens, cb_unc, cb_all, "lo2", alpha / 2.0, eta=eta, censoring_model=censoring_model,
-        rul_cap=rul_cap, two_sided=True, _ctx=ctx,
+        rul_cap=rul_cap, two_sided=True, shrinkage_kappa=shrinkage_kappa, n_folds=n_folds, _ctx=ctx,
     )
     q_hi_glob = calibrate_dr_survunit_tail(
         cal_cens, cb_unc, cb_all, "hi2", alpha / 2.0, eta=eta, censoring_model=censoring_model,
-        rul_cap=rul_cap, two_sided=True, _ctx=ctx,
+        rul_cap=rul_cap, two_sided=True, shrinkage_kappa=shrinkage_kappa, n_folds=n_folds, _ctx=ctx,
     )
     q_1s_glob = calibrate_dr_survunit_tail(
         cal_cens, cb_unc, cb_all, "lo1", alpha, eta=eta, censoring_model=censoring_model,
-        rul_cap=rul_cap, two_sided=False, _ctx=ctx,
+        rul_cap=rul_cap, two_sided=False, shrinkage_kappa=shrinkage_kappa, n_folds=n_folds, _ctx=ctx,
     )
     if not stage_adaptive:
         return {-1: q_lo_glob}, {-1: q_hi_glob}, {-1: q_1s_glob}
@@ -686,17 +855,20 @@ def calibrate_dr_survunit_stage_cp(
         q_lo_map[gi] = calibrate_dr_survunit_tail(
             cal_cens, cb_unc, cb_all, "lo2", alpha / 2.0, eta=eta, censoring_model=censoring_model,
             stage_filter=gi, cal_stages_unc=cal_stages_unc, cal_stages_all=cal_stages_all,
-            min_unc_units=min_unc_units, rul_cap=rul_cap, two_sided=True, _ctx=ctx,
+            min_unc_units=min_unc_units, rul_cap=rul_cap, two_sided=True,
+            shrinkage_kappa=shrinkage_kappa, n_folds=n_folds, _ctx=ctx,
         )
         q_hi_map[gi] = calibrate_dr_survunit_tail(
             cal_cens, cb_unc, cb_all, "hi2", alpha / 2.0, eta=eta, censoring_model=censoring_model,
             stage_filter=gi, cal_stages_unc=cal_stages_unc, cal_stages_all=cal_stages_all,
-            min_unc_units=min_unc_units, rul_cap=rul_cap, two_sided=True, _ctx=ctx,
+            min_unc_units=min_unc_units, rul_cap=rul_cap, two_sided=True,
+            shrinkage_kappa=shrinkage_kappa, n_folds=n_folds, _ctx=ctx,
         )
         q_1s_map[gi] = calibrate_dr_survunit_tail(
             cal_cens, cb_unc, cb_all, "lo1", alpha, eta=eta, censoring_model=censoring_model,
             stage_filter=gi, cal_stages_unc=cal_stages_unc, cal_stages_all=cal_stages_all,
-            min_unc_units=min_unc_units, rul_cap=rul_cap, two_sided=False, _ctx=ctx,
+            min_unc_units=min_unc_units, rul_cap=rul_cap, two_sided=False,
+            shrinkage_kappa=shrinkage_kappa, n_folds=n_folds, _ctx=ctx,
         )
     return q_lo_map, q_hi_map, q_1s_map
 
@@ -864,6 +1036,8 @@ class MaintenanceResult:
     mean_cost: float
     mean_wasted_rul: float
     n_units: int
+    cost_rate_100: float = 0.0
+    mean_useful_cycles: float = 0.0
 
 
 def simulate_unit_maintenance(
@@ -921,46 +1095,71 @@ def calibrate_dr_survunit_crc(
     lead_time: float = 10.0,
     eta: float = 0.10,
     censoring_model: str = "km",
+    n_folds: int = 5,
     n_grid: int = 180,
 ) -> float:
-    """Theorem 4: Partial-Observability Doubly-Robust Conformal Risk Control (DR-SurvUnit-CRC).
+    """Theorem 4: Strict V-Fold Cross-Fitted Partial-Observability DR-SurvUnit-CRC.
 
-    For each censored unit k (Delta_k = 0), if trigger tau_k(lambda) <= C_k - L_lead, then
-    true RUL at trigger exceeds C_k - tau_k(lambda) >= L_lead, so ell_k(lambda) = 0 is
-    deterministically observed (partial observability!). Remaining risk-censored units enter
-    through the cross-fitted Martingale AIPCW influence function.
+    1. Fits censoring survival G_hat^{(-v)} and conditional risk kernel m_hat^{(-v)} strictly out-of-fold.
+    2. Exploits F_u-predictable partial observability: whenever tau_k(lambda) <= u - L_lead,
+       ell_k(lambda) = 0 deterministically, contributing to the exact deterministically observed
+       effective sample size K_obs(lambda) = K_u + sum_{Delta_k=0} I{tau_k(lambda) <= C_k - L_lead},
+       preventing small-sample day-1 degeneracy under heavy censoring while keeping the finite-sample
+       cushion (K_obs(lambda) * R_iso(lambda) + 1) / (K_obs(lambda) + 1) monotonically non-increasing.
     """
     K = len(cal_cens)
     T = np.array([cu.observed_duration for cu in cal_cens], dtype=np.float64)
     D = np.array([cu.event for cu in cal_cens], dtype=np.int64)
     Z = np.vstack([cu.truncated_record.cond_vec for cu in cal_cens])
-    Zs = StandardScaler().fit_transform(Z)
-    d2 = np.sum((Zs[:, None, :] - Zs[None, :, :]) ** 2, axis=2)
-    pos_d2 = d2[d2 > 0]
-    bw = max(float(np.median(pos_d2)) if len(pos_d2) > 0 else 1.0, 1.0)
-    K_mat = np.exp(-0.5 * d2 / bw)
-    np.fill_diagonal(K_mat, 0.0)
-
-    c_times, G_r = _fit_censoring_table(T, D, Z, censoring_model=censoring_model)
-    M = len(c_times)
 
     lbs_list = [cal_lbs_by_uid[cu.base.unit_id] for cu in cal_cens]
     max_lb = max(float(np.max(lb)) for lb in lbs_list)
     grid = np.linspace(lead_time, max(lead_time + 10.0, max_lb + 5.0), n_grid)
 
-    # Precompute IPCW donor weights so kernel conditional risk m_hat is debiased
-    g_unc_w = np.ones(K, dtype=np.float64)
-    if M > 0:
-        G_r_safe = np.maximum(G_r, float(eta))
-        for k in range(K):
-            j_end = int(np.searchsorted(c_times, T[k], side="left"))
-            g_tk = float(G_r_safe[k, j_end - 1]) if j_end > 0 else 1.0
-            g_unc_w[k] = 1.0 / g_tk
+    has_censoring = int(np.sum(D == 0)) > 0
+    fold_ids = _make_stratified_folds(T, D, n_folds=n_folds) if has_censoring else np.zeros(K, dtype=np.int64)
+    V = int(np.max(fold_ids)) + 1 if has_censoring else 1
 
-    # Evaluate Martingale AIPCW risk across full grid, then apply antitonic projection (L_inf contraction!)
+    # Precompute out-of-fold censoring tables and kernel matrices ONCE across the lambda grid
+    fold_ctx = []
+    if has_censoring:
+        for v in range(V):
+            val_idx = np.where(fold_ids == v)[0]
+            tr_idx = np.where(fold_ids != v)[0]
+            if len(val_idx) == 0 or len(tr_idx) == 0:
+                continue
+            T_tr, D_tr, Z_tr = T[tr_idx], D[tr_idx], Z[tr_idx]
+            T_va, D_va, Z_va = T[val_idx], D[val_idx], Z[val_idx]
+            sc = StandardScaler().fit(Z_tr)
+            Zs_tr = np.clip(sc.transform(Z_tr), -4.0, 4.0)
+            Zs_va = np.clip(sc.transform(Z_va), -4.0, 4.0)
+            d2_tr = np.sum((Zs_tr[:, None, :] - Zs_tr[None, :, :]) ** 2, axis=2)
+            pos_d2 = d2_tr[d2_tr > 0]
+            bw = max(float(np.median(pos_d2)) if len(pos_d2) > 0 else 1.0, 1.0)
+            K_vt = np.exp(-0.5 * np.sum((Zs_va[:, None, :] - Zs_tr[None, :, :]) ** 2, axis=2) / bw)
+
+            if censoring_model == "cox" and len(T_tr) >= 12 and int((1 - D_tr).sum()) >= 3:
+                cox = CoxCensoringModel(l2_reg=2.0, max_components=3).fit(T_tr, D_tr, Z_tr)
+                c_times, G_r_tr = cox.censoring_table(Z_tr)
+                _, G_r_va = cox.censoring_table(Z_va)
+            else:
+                c_times, G_r_tr = km_censoring_table(T_tr, D_tr)
+                G_r_va = (
+                    np.broadcast_to(G_r_tr[0:1, :], (len(val_idx), len(c_times))).copy()
+                    if len(c_times) > 0
+                    else np.ones((len(val_idx), 0), dtype=np.float64)
+                )
+            g_tr_w = np.ones(len(tr_idx), dtype=np.float64)
+            if len(c_times) > 0:
+                G_safe = np.maximum(G_r_tr, float(eta))
+                for pi in range(len(tr_idx)):
+                    je = int(np.searchsorted(c_times, T_tr[pi], side="left"))
+                    g_tr_w[pi] = 1.0 / (float(G_safe[pi, je - 1]) if je > 0 else 1.0)
+            fold_ctx.append((val_idx, tr_idx, T_tr, D_tr, T_va, D_va, c_times, G_r_va, K_vt, g_tr_w))
+
     r_raw = np.zeros(len(grid), dtype=np.float64)
-    k_eff = max(float(np.sum(D == 1)), 1.0)
-    unc_mask = (D == 1)
+    k_obs_arr = np.zeros(len(grid), dtype=np.float64)
+    k_u = float(np.sum(D == 1))
 
     for gi, lam in enumerate(grid):
         L_obs = np.zeros((K, 1), dtype=np.float64)
@@ -974,32 +1173,46 @@ def calibrate_dr_survunit_crc(
             if cu.event == 1:
                 L_obs[k, 0] = 1.0 if simulate_unit_maintenance(cal_ruls_by_uid[uid], lb, float(lam), lead_time=lead_time)[0] else 0.0
 
-        if M == 0:
+        # Exact number of units with deterministically observed maintenance loss at threshold lam
+        k_det_cens = float(np.sum((D == 0) & (trig_cycles <= (T - lead_time))))
+        k_obs_arr[gi] = max(k_u + k_det_cens, 1.0)
+
+        if not has_censoring:
             r_raw[gi] = float(L_obs.mean())
         else:
-            m_at_ct = np.zeros((K, M, 1), dtype=np.float64)
-            for j, t_j in enumerate(c_times):
-                donors = unc_mask & (T > t_j) & (trig_cycles > t_j - lead_time)
-                if int(donors.sum()) < 2:
-                    donors = unc_mask & (T > t_j)
-                if int(donors.sum()) < 2:
-                    donors = unc_mask
-                Wj = K_mat[:, donors] * g_unc_w[None, donors]
-                Ws = Wj.sum(axis=1, keepdims=True)
-                zr = Ws[:, 0] < 1e-12
-                if np.any(zr):
-                    Wj[zr] = g_unc_w[None, donors]
+            psi_all = np.zeros((K, 1), dtype=np.float64)
+            for val_idx, tr_idx, T_tr, D_tr, T_va, D_va, c_times, G_r_va, K_vt, g_tr_w in fold_ctx:
+                M = len(c_times)
+                if M == 0:
+                    psi_all[val_idx] = L_obs[val_idx]
+                    continue
+                unc_tr = (D_tr == 1)
+                tr_trig = trig_cycles[tr_idx]
+                va_trig = trig_cycles[val_idx]
+                m_va = np.zeros((len(val_idx), M, 1), dtype=np.float64)
+                for j, t_j in enumerate(c_times):
+                    donors = unc_tr & (T_tr > t_j) & (tr_trig > t_j - lead_time)
+                    if int(donors.sum()) < 2:
+                        donors = unc_tr & (T_tr > t_j)
+                    if int(donors.sum()) < 2:
+                        donors = unc_tr
+                    if not np.any(donors):
+                        continue
+                    Wj = K_vt[:, donors] * g_tr_w[None, donors]
                     Ws = Wj.sum(axis=1, keepdims=True)
-                pred_j = (Wj @ L_obs[donors]) / Ws
-                pred_j[trig_cycles <= (t_j - lead_time), 0] = 0.0
-                m_at_ct[:, j, :] = pred_j
+                    zr = Ws[:, 0] < 1e-12
+                    if np.any(zr):
+                        Wj[zr] = g_tr_w[None, donors]
+                        Ws = Wj.sum(axis=1, keepdims=True)
+                    pred_j = (Wj @ L_obs[tr_idx[donors]]) / Ws
+                    pred_j[va_trig <= (t_j - lead_time), 0] = 0.0
+                    m_va[:, j, :] = pred_j
+                psi_all[val_idx] = martingale_aipcw_unit_values(T_va, D_va, L_obs[val_idx], m_va, c_times, G_r_va, eta=eta)
+            r_raw[gi] = float(np.mean(psi_all))
 
-            psi = martingale_aipcw_unit_values(T, D, L_obs, m_at_ct, c_times, G_r, eta=eta)
-            r_raw[gi] = float(np.mean(psi))
-
-    # Antitonic (monotonically non-increasing) PAV projection + finite-sample conformal cushion
+    # Antitonic PAV projection + monotone partial-observability finite-sample cushion
     r_iso = IsotonicRegression(increasing=False, y_min=0.0, y_max=1.0).fit_transform(np.arange(len(grid)), r_raw)
-    r_upper = (r_iso * k_eff + 1.0) / (k_eff + 1.0)
+    r_upper = (r_iso * k_obs_arr + 1.0) / (k_obs_arr + 1.0)
     feasible = np.where(r_upper <= alpha_risk)[0]
     if len(feasible) > 0:
         return float(grid[int(feasible[0])])
@@ -1015,17 +1228,23 @@ def evaluate_maintenance_fleet(
     lead_time: float = 10.0,
     wasted_cycle_penalty: float = 0.5,
 ) -> MaintenanceResult:
-    fails, costs, wastes = [], [], []
+    fails, costs, wastes, base_costs, useful_cycles = [], [], [], [], []
     for r, lb in zip(test_units_true_ruls, test_units_lower_bounds):
         failed, wasted, base_c = simulate_unit_maintenance(
             r, lb, threshold_lambda, cost_preventive=cost_preventive,
             cost_failure=cost_failure, lead_time=lead_time,
         )
-        total_life = max(float(r[0]) + 1.0, 1.0)
+        trig = np.where(lb <= threshold_lambda)[0]
+        total_life = max(float(len(r)), 1.0)
+        useful = total_life if (failed or len(trig) == 0) else float(trig[0] + 1)
         c = base_c + wasted_cycle_penalty * (wasted / total_life) * cost_preventive
         fails.append(1.0 if failed else 0.0)
         costs.append(c)
+        base_costs.append(base_c)
+        useful_cycles.append(useful)
         wastes.append(wasted)
+    mean_useful = float(np.mean(useful_cycles))
+    cost_rate_100 = 100.0 * float(np.mean(base_costs)) / max(mean_useful, 1.0)
     return MaintenanceResult(
         lambda_hat=float(threshold_lambda),
         target_risk=float("nan"),
@@ -1033,6 +1252,8 @@ def evaluate_maintenance_fleet(
         mean_cost=float(np.mean(costs)),
         mean_wasted_rul=float(np.mean(wastes)),
         n_units=len(test_units_true_ruls),
+        cost_rate_100=cost_rate_100,
+        mean_useful_cycles=mean_useful,
     )
 
 
