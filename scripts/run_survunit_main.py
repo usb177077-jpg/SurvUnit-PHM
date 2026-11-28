@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import wilcoxon
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
 from data_loader import UnitRecord, load_battery_dataset, load_cmapss_dataset, split_units
@@ -25,12 +25,14 @@ from phm_backbones import QuantileHGB
 from survunit_core import (
     apply_industrial_censoring,
     calibrate_asymmetric_survunit,
+    calibrate_csa_cutoff,
     calibrate_dr_survunit_crc,
     calibrate_dr_survunit_stage_cp,
     calibrate_ipcw_unit_cp,
     calibrate_survunit_crc,
     calibrate_survunit_stage_cp,
     compute_causal_stage_bins,
+    compute_tail_positivity_rate,
     compute_unit_ipcw_weights,
     conformal_quantile,
     evaluate_intervals,
@@ -38,7 +40,7 @@ from survunit_core import (
     evaluate_one_sided,
 )
 
-RAW_ROOT = os.path.join(ROOT, "data", "raw")
+RAW_ROOT = os.path.join(ROOT, "02_数据", "raw")
 OUT_DIR = os.path.join(ROOT, "results")
 os.makedirs(OUT_DIR, exist_ok=True)
 
@@ -144,6 +146,16 @@ def run_single_fold(
         np.maximum(0.0, te_b.q_lo_1s - _apply_stage_map(q1_ccs, te_stages)),
     )
 
+    # 4b. CSA-Cutoff (Candes, Lei & Ren 2023 adaptation)
+    q2_csa, q1_csa = calibrate_csa_cutoff(cal_cens, cb_unc, alpha=alpha, cutoff_quantile=0.35)
+    methods_preds["CSA-Cutoff"] = (
+        np.maximum(0.0, cb_unc.q_lo_1s - q1_csa),
+        np.maximum(0.0, cb_all.q_lo_1s - q1_csa),
+        np.maximum(0.0, te_b.q_lo_2s - q2_csa),
+        te_b.q_hi_2s + q2_csa,
+        np.maximum(0.0, te_b.q_lo_1s - q1_csa),
+    )
+
     # 5. IPCW-SurvUnit-Sym (ablation)
     q2_sym = calibrate_ipcw_unit_cp(s_sym, cb_unc.unit_ids, ipcw_map, alpha, finite_fallback=True)
     q1_sym = calibrate_ipcw_unit_cp(s_1s, cb_unc.unit_ids, ipcw_map, alpha, finite_fallback=True)
@@ -197,6 +209,10 @@ def run_single_fold(
         np.maximum(0.0, te_b.q_lo_1s - _apply_stage_map(q1_dr, te_stages)),
     )
 
+    tau_cal, tail_exceed_rate = compute_tail_positivity_rate(
+        cal_cens, np.array([u.total_life for u in te_units], dtype=np.float64), eta=eta_floor
+    )
+
     cal_rows = []
     mae = float(np.mean(np.abs(te_b.y_true - te_b.y_point)))
     for m_name, (_, _, lo2, hi2, lo1) in methods_preds.items():
@@ -209,6 +225,7 @@ def run_single_fold(
             "dataset": ds_name,
             "censor_rate": censor_rate,
             "realized_cens": realized_cal_cens,
+            "tail_exceed_rate": tail_exceed_rate,
             "seed": seed,
             "method": m_name,
             "mae": mae,
@@ -229,22 +246,20 @@ def run_single_fold(
             "stage2_cov2": ev2.get("stage2_cov", np.nan),
         })
 
-    # --- Maintenance Policies (Theorem 4 evaluation) ---
+    # --- Maintenance Policies (Theorem 4: ZERO DATA-SNOOPING on fixed training-stage q_lo_1s!) ---
     cal_u_ids = np.unique(cb_unc.unit_ids)
     cal_ruls_list = [cb_unc.y_true[cb_unc.unit_ids == u] for u in cal_u_ids]
     cal_w_ipcw = np.array([ipcw_map.get(u, 1.0) for u in cal_u_ids], dtype=np.float64)
     cal_w_ones = np.ones(len(cal_u_ids), dtype=np.float64)
 
-    cal_lb_cc = [methods_preds["CC-Unit-CQR"][0][cb_unc.unit_ids == u] for u in cal_u_ids]
-    cal_lb_ip = [methods_preds["IPCW-SurvUnit"][0][cb_unc.unit_ids == u] for u in cal_u_ids]
-
-    # For DR-SurvUnit-CRC: full dictionary over ALL K calibration units (uncensored + censored!)
+    # Strictly fixed training-stage backbone lower quantile q_lo_1s (zero calibration reuse -> exact exchangeability!)
+    cal_lb_fixed = [cb_unc.q_lo_1s[cb_unc.unit_ids == u] for u in cal_u_ids]
     cal_ruls_uid = {u: cb_unc.y_true[cb_unc.unit_ids == u] for u in cal_u_ids}
-    cal_lbs_dr_uid = {
+    cal_lbs_all_uid = {
         cu.base.unit_id: (
-            methods_preds["DR-SurvUnit-CP"][0][cb_unc.unit_ids == cu.base.unit_id]
+            cb_unc.q_lo_1s[cb_unc.unit_ids == cu.base.unit_id]
             if cu.event == 1
-            else methods_preds["DR-SurvUnit-CP"][1][cb_all.unit_ids == cu.base.unit_id]
+            else cb_all.q_lo_1s[cb_all.unit_ids == cu.base.unit_id]
         )
         for cu in cal_cens
     }
@@ -254,23 +269,20 @@ def run_single_fold(
     te_pt_list = [te_b.y_point[te_b.unit_ids == u] for u in te_u_ids]
     te_nat_list = [te_b.q_lo_1s[te_b.unit_ids == u] for u in te_u_ids]
     te_pool_list = [methods_preds["Pooled-CQR"][4][te_b.unit_ids == u] for u in te_u_ids]
-    te_lb_cc = [methods_preds["CC-Unit-CQR"][4][te_b.unit_ids == u] for u in te_u_ids]
-    te_lb_ip = [methods_preds["IPCW-SurvUnit"][4][te_b.unit_ids == u] for u in te_u_ids]
-    te_lb_dr = [methods_preds["DR-SurvUnit-CP"][4][te_b.unit_ids == u] for u in te_u_ids]
 
     maint_rows = []
     for alpha_risk in [0.05, 0.10]:
-        lam_cc = calibrate_survunit_crc(cal_ruls_list, cal_lb_cc, cal_w_ones, alpha_risk=alpha_risk, lead_time=lead_time, w_test=1.0)
-        lam_ip = calibrate_survunit_crc(cal_ruls_list, cal_lb_ip, cal_w_ipcw, alpha_risk=alpha_risk, lead_time=lead_time, w_test=float(np.mean(cal_w_ipcw)))
-        lam_dr = calibrate_dr_survunit_crc(cal_cens, cal_ruls_uid, cal_lbs_dr_uid, alpha_risk=alpha_risk, lead_time=lead_time, eta=eta_floor)
+        lam_cc = calibrate_survunit_crc(cal_ruls_list, cal_lb_fixed, cal_w_ones, alpha_risk=alpha_risk, lead_time=lead_time, w_test=1.0)
+        lam_ip = calibrate_survunit_crc(cal_ruls_list, cal_lb_fixed, cal_w_ipcw, alpha_risk=alpha_risk, lead_time=lead_time, w_test=float(np.mean(cal_w_ipcw)))
+        lam_dr = calibrate_dr_survunit_crc(cal_cens, cal_ruls_uid, cal_lbs_all_uid, alpha_risk=alpha_risk, lead_time=lead_time, eta=eta_floor)
 
         policies = [
             ("Point-Threshold", te_pt_list, lead_time),
             ("Native-q10-Policy", te_nat_list, lead_time),
             ("Pooled-CQR-Policy", te_pool_list, lead_time),
-            ("CC-Unit-CRC", te_lb_cc, lam_cc),
-            ("IPCW-SurvUnit-CRC", te_lb_ip, lam_ip),
-            ("DR-SurvUnit-CRC", te_lb_dr, lam_dr),
+            ("CC-Unit-CRC", te_nat_list, lam_cc),
+            ("IPCW-SurvUnit-CRC", te_nat_list, lam_ip),
+            ("DR-SurvUnit-CRC", te_nat_list, lam_dr),
         ]
         for p_name, lb_list, lam in policies:
             mr = evaluate_maintenance_fleet(
@@ -287,6 +299,8 @@ def run_single_fold(
                 "lambda_hat": mr.lambda_hat,
                 "failure_rate": mr.failure_rate,
                 "mean_cost": mr.mean_cost,
+                "cost_rate_100": mr.cost_rate_100,
+                "mean_useful_cycles": mr.mean_useful_cycles,
                 "mean_wasted_rul": mr.mean_wasted_rul,
                 "n_units": mr.n_units,
             })
@@ -327,7 +341,7 @@ def main():
         piv_p = sub_df.pivot_table(index=["dataset", "censor_rate", "seed"], columns="method", values="pinball1")
         piv_q2 = sub_df.pivot_table(index=["dataset", "censor_rate", "seed"], columns="method", values="cov2_q10")
         piv_c2 = sub_df.pivot_table(index=["dataset", "censor_rate", "seed"], columns="method", values="cov2_unit")
-        for base in ["Native-Quantile", "Pooled-CQR", "CC-Unit-CQR", "IPCW-SurvUnit"]:
+        for base in ["Native-Quantile", "Pooled-CQR", "CC-Unit-CQR", "CSA-Cutoff", "IPCW-SurvUnit"]:
             for mname, piv, better in [
                 ("winkler2", piv_w, "lower"),
                 ("pinball1", piv_p, "lower"),
@@ -347,11 +361,11 @@ def main():
 
     for ar in [0.05, 0.10]:
         sub_m = df_maint[(df_maint["alpha_risk"] == ar) & (df_maint["censor_rate"] > 0.0)]
-        piv_cost = sub_m.pivot_table(index=["dataset", "censor_rate", "seed"], columns="policy", values="mean_cost")
+        piv_cost = sub_m.pivot_table(index=["dataset", "censor_rate", "seed"], columns="policy", values="cost_rate_100")
         piv_fail = sub_m.pivot_table(index=["dataset", "censor_rate", "seed"], columns="policy", values="failure_rate")
         piv_waste = sub_m.pivot_table(index=["dataset", "censor_rate", "seed"], columns="policy", values="mean_wasted_rul")
         for base in ["Point-Threshold", "Native-q10-Policy", "Pooled-CQR-Policy", "CC-Unit-CRC", "IPCW-SurvUnit-CRC"]:
-            for mname, piv in [(f"maint_cost_a{ar}", piv_cost), (f"maint_fail_a{ar}", piv_fail), (f"maint_waste_a{ar}", piv_waste)]:
+            for mname, piv in [(f"maint_cr100_a{ar}", piv_cost), (f"maint_fail_a{ar}", piv_fail), (f"maint_waste_a{ar}", piv_waste)]:
                 a = piv["DR-SurvUnit-CRC"].to_numpy()
                 b = piv[base].to_numpy()
                 valid = np.abs(a - b) > 1e-12
@@ -365,10 +379,10 @@ def main():
     df_stats = pd.DataFrame(stats_rows)
     df_stats.to_csv(os.path.join(OUT_DIR, "wilcoxon_tests.csv"), index=False)
 
-    print(f"\n=== EXP 1 v4 DONE in {time.time() - t0:.1f}s ===")
-    print(df_cal.groupby(["censor_rate", "method"])[["cov2_unit", "cov2_q10", "width2", "winkler2", "cov1_unit", "cov1_q10", "pinball1"]].mean().round(4).to_string())
-    print("\n--- Maintenance (alpha_risk = 0.05 & 0.10) ---")
-    print(df_maint.groupby(["alpha_risk", "censor_rate", "policy"])[["failure_rate", "mean_cost", "mean_wasted_rul"]].mean().round(4).to_string())
+    print(f"\n=== EXP 1 v5 DONE in {time.time() - t0:.1f}s ===")
+    print(df_cal.groupby(["censor_rate", "method"])[["cov2_unit", "cov2_q10", "width2", "winkler2", "cov1_unit", "cov1_q10", "pinball1", "tail_exceed_rate"]].mean().round(4).to_string())
+    print("\n--- Maintenance (alpha_risk = 0.05 & 0.10, with Renewal-Reward CR_100) ---")
+    print(df_maint.groupby(["alpha_risk", "censor_rate", "policy"])[["failure_rate", "cost_rate_100", "mean_cost", "mean_wasted_rul"]].mean().round(4).to_string())
     print("\n--- Key Wilcoxon Tests (censor_40_60 & censor_60) ---")
     print(df_stats[df_stats["scope"].isin(["censor_40_60", "censor_60"])].round(5).to_string(index=False))
 

@@ -11,7 +11,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 RES_DIR = os.path.join(ROOT, "results")
 FIG_DIR = os.path.join(ROOT, "figures")
 TAB_DIR = os.path.join(ROOT, "tables")
@@ -274,24 +274,26 @@ def plot_fig5_backbones_and_extreme(df_off: pd.DataFrame, df_bat: pd.DataFrame, 
     ax.set_ylabel("Unit Mean Winkler Score ($\\downarrow$)")
     ax.set_title("(b) 4 Battery Fleets (40% Cens.)", pad=6)
 
-    # (c) Covariate-dependent & 70% Extreme Censoring Winkler Score (consistent across all 3 panels!)
+    # (c) Strong Covariate-Dependent & 70% Extreme Censoring Winkler Score (consistent across all 3 panels!)
     ax = axes[2]
     _clean_ax(ax)
-    xs = sorted(df_cov["censor_rate"].unique())
+    df_sc = df_cov[df_cov["mechanism"] == "strong_covariate"] if "mechanism" in df_cov.columns else df_cov
+    xs = sorted(df_sc["censor_rate"].unique())
     x_pct = [int(round(100 * c)) for c in xs]
     for m, lbl, mk, col, ls in [
         ("Pooled-CQR", "Pooled-CQR", "v", PAL["Pooled-CQR"], "--"),
         ("CC-Unit-CQR", "CC-Unit-CQR", "s", PAL["CC-Unit-CQR"], "-."),
+        ("IPCW-KM", "IPCW-KM", "^", "#999999", ":"),
         ("IPCW-Cox", "IPCW-Cox", "D", PAL["IPCW-SurvUnit"], "--"),
         ("DR-SurvUnit-Cox", "DR-SurvUnit-Cox (Ours)", "o", PAL["DR-SurvUnit-CP"], "-"),
     ]:
-        g = df_cov[df_cov["method"] == m].groupby("censor_rate")["winkler2"].mean().reindex(xs)
+        g = df_sc[df_sc["method"] == m].groupby("censor_rate")["winkler2"].mean().reindex(xs)
         ax.plot(x_pct, g, marker=mk, color=col, lw=2.2 if "DR" in m else 1.4, ls=ls, label=lbl)
     ax.set_xticks(x_pct)
-    ax.set_xlabel("Covariate-Dependent Censoring (%)")
+    ax.set_xlabel("Strong Covariate Censoring (%)")
     ax.set_ylabel("Unit Mean Winkler Score ($\\downarrow$)")
-    ax.set_title("(c) Extreme Censoring up to 70%", pad=6)
-    ax.legend(loc="upper left", fontsize=6.6)
+    ax.set_title("(c) Strong Covariate Censoring (to 70%)", pad=6)
+    ax.legend(loc="upper left", fontsize=6.4)
 
     handles, leg_labels = axes[0].get_legend_handles_labels()
     fig.legend(handles, leg_labels, loc="upper center", bbox_to_anchor=(0.35, 1.07), ncol=5, frameon=True, columnspacing=0.9)
@@ -345,8 +347,8 @@ def plot_fig6_maintenance(df_maint: pd.DataFrame, df_ab: pd.DataFrame):
     ax.plot(cr["param"], cr["winkler2"], marker="v", color=PAL["Pooled-CQR"], lw=1.5, label="Pooled-CQR")
     ax.plot(cr["param"], cr["cov2"], marker="o", color=PAL["DR-SurvUnit-CRC"], lw=2.2, label="DR-SurvUnit-CRC (Ours)")
     ax.set_xlabel("Failure-to-Preventive Cost Ratio $C_f / C_p$")
-    ax.set_ylabel("Expected Lifecycle Cost ($\\downarrow$)")
-    ax.set_title("(c) Cost Scaling Under Asymmetric Risk", pad=6)
+    ax.set_ylabel("Renewal Cost Rate $\\mathrm{CR}_{100}$ ($\\downarrow$)")
+    ax.set_title("(c) Renewal Cost Rate vs. $C_f / C_p$", pad=6)
     ax.legend(loc="upper left", fontsize=6.8)
 
     handles, leg_labels = axes[0].get_legend_handles_labels()
@@ -464,29 +466,34 @@ def write_all_tables(df_cal, df_maint, df_off, df_bat, df_cov, df_dr, df_rt):
         ("Pooled-CQR", "Pooled-CQR"),
         ("CC-Unit-CQR", "CC-Unit-CQR"),
         ("CC-Unit-Stage", "CC-Unit-Stage"),
+        ("CSA-Cutoff", "CSA-Cutoff~\\cite{candes2023conformalized}"),
         ("IPCW-SurvUnit-Sym", "IPCW-SurvUnit-Sym"),
         ("IPCW-SurvUnit", "IPCW-SurvUnit (Abl.)"),
         ("DR-SurvUnit-Global", "DR-SurvUnit-Global"),
         ("DR-SurvUnit-CP", "\\textbf{DR-SurvUnit-CP (Ours)}"),
     ]
     g = df_cal.groupby(["censor_rate", "method"])[["cov2_unit", "cov2_q10", "width2", "winkler2", "cov1_unit", "cov1_q10", "pinball1"]].mean()
+    tail_p = df_cal.groupby("censor_rate")["tail_exceed_rate"].mean() if "tail_exceed_rate" in df_cal.columns else None
     lines = [
         r"\begin{table*}[!t]", r"\centering",
-        r"\caption{Calibration performance averaged over 8 real-world benchmarks $\times$ 5 unit-level seeds (nominal $1-\alpha=0.90$) across right-censoring rates $c \in \{0\%, 20\%, 40\%, 60\%\}$. Best strictly proper Winkler Score ($\downarrow$) and one-sided Pinball Loss ($\downarrow$) per censoring level are bolded.}",
+        r"\caption{Calibration performance averaged over 8 real-world benchmarks $\times$ 5 unit-level seeds (nominal $1-\alpha=0.90$) across right-censoring rates $c \in \{0\%, 20\%, 40\%, 60\%\}$, with empirical tail positivity exceedance $\hat{p}_{\mathrm{tail}} = \hat{\PP}(E_{\mathrm{test}}>\tau_{\mathrm{cal}})$ noted per censoring level. Best strictly proper Winkler Score ($\downarrow$) and one-sided Pinball Loss ($\downarrow$) per level are bolded.}",
         r"\label{tab:main_censoring}", r"\footnotesize",
         r"\resizebox{\textwidth}{!}{%",
         r"\begin{tabular}{llrrrrrrr}", r"\toprule",
         r" & & \multicolumn{4}{c}{Two-Sided 90\% Interval} & \multicolumn{3}{c}{One-Sided 90\% Lower Bound} \\",
         r"\cmidrule(lr){3-6}\cmidrule(lr){7-9}",
-        r"Cens. & Method & Unit Cov. & $q_{10}$ Cov. & Width & Winkler ($\downarrow$) & Unit Cov. & $q_{10}$ Cov. & Pinball ($\downarrow$) \\",
+        r"Cens. ($\hat{p}_{\mathrm{tail}}$) & Method & Unit Cov. & $q_{10}$ Cov. & Width & Winkler ($\downarrow$) & Unit Cov. & $q_{10}$ Cov. & Pinball ($\downarrow$) \\",
         r"\midrule",
     ]
     for ci, cr in enumerate([0.0, 0.20, 0.40, 0.60]):
         sub = g.loc[cr]
         bw, bp = sub["winkler2"].min(), sub["pinball1"].min()
+        tp_str = f" ({tail_p.loc[cr]:.2f})" if tail_p is not None else ""
         for j, (mk, md) in enumerate(methods):
+            if mk not in sub.index:
+                continue
             r = sub.loc[mk]
-            cs = f"{int(round(100*cr))}\\%" if j == 0 else ""
+            cs = f"{int(round(100*cr))}\\%{tp_str}" if j == 0 else ""
             ws = f"\\textbf{{{r['winkler2']:.1f}}}" if abs(r["winkler2"] - bw) < 1e-6 else f"{r['winkler2']:.1f}"
             ps = f"\\textbf{{{r['pinball1']:.2f}}}" if abs(r["pinball1"] - bp) < 1e-6 else f"{r['pinball1']:.2f}"
             lines.append(f"{cs} & {md} & {r['cov2_unit']:.3f} & {r['cov2_q10']:.3f} & {r['width2']:.1f} & {ws} & {r['cov1_unit']:.3f} & {r['cov1_q10']:.3f} & {ps} \\\\")
@@ -558,8 +565,7 @@ def write_all_tables(df_cal, df_maint, df_off, df_bat, df_cov, df_dr, df_rt):
     lines += [r"\bottomrule", r"\end{tabular}%", r"}", r"\end{table*}"]
     open(os.path.join(TAB_DIR, "tab_backbones_official.tex"), "w").write("\n".join(lines) + "\n")
 
-    # Table: Covariate-dependent & 70% extreme censoring (with Cox-IPCW + DR-SurvUnit-Cox)
-    g_cov = df_cov.groupby(["censor_rate", "method"])[["cov2_unit", "cov2_q10", "winkler2", "pinball1"]].mean()
+    # Table: Strong covariate-dependent (40/60/70%) + Informative state-dependent censoring stress test
     cm_list = [
         ("Pooled-CQR", "Pooled-CQR"),
         ("CC-Unit-CQR", "CC-Unit-CQR"),
@@ -568,30 +574,37 @@ def write_all_tables(df_cal, df_maint, df_off, df_bat, df_cov, df_dr, df_rt):
         ("DR-SurvUnit-KM", "DR-SurvUnit-KM"),
         ("DR-SurvUnit-Cox", "\\textbf{DR-SurvUnit-Cox (Ours)}"),
     ]
+    g_cov = df_cov.groupby(["mechanism", "censor_rate", "method"])[["cov2_unit", "cov2_q10", "winkler2", "pinball1"]].mean()
     lines = [
         r"\begin{table}[!t]", r"\centering",
-        r"\caption{Stress test under covariate-dependent right-censoring ($C_k \perp E_k \mid Z_k$) up to extreme 70\% censoring across all 8 datasets $\times$ 3 seeds.}",
+        r"\caption{Stress tests across 8 benchmarks $\times$ 3 seeds: strong operating-regime covariate-dependent censoring ($C_k \perp E_k \mid Z_k$, up to 70\%) and informative state-dependent censoring (deliberately violating Assumption~\ref{ass:censor} at 40\%).}",
         r"\label{tab:cov_extreme}", r"\footnotesize",
         r"\resizebox{\columnwidth}{!}{%",
         r"\begin{tabular}{llrrrr}", r"\toprule",
-        r"Cens. & Method & Cov. & $q_{10}$ & Winkler ($\downarrow$) & Pinball ($\downarrow$) \\",
+        r"Regime & Method & Cov. & $q_{10}$ & Winkler ($\downarrow$) & Pinball ($\downarrow$) \\",
         r"\midrule",
     ]
-    for ci, cr in enumerate([0.40, 0.60, 0.70]):
-        sub = g_cov.loc[cr]
+    regimes = [
+        ("strong_covariate", 0.40, "Cov-40\\%"),
+        ("strong_covariate", 0.60, "Cov-60\\%"),
+        ("strong_covariate", 0.70, "Cov-70\\%"),
+        ("informative_state", 0.40, "Inf-40\\%"),
+    ]
+    for ri, (mech, cr, rlbl) in enumerate(regimes):
+        sub = g_cov.loc[(mech, cr)]
         bw, bp = sub["winkler2"].min(), sub["pinball1"].min()
         for j, (mk, md) in enumerate(cm_list):
             r = sub.loc[mk]
-            cs = f"{int(round(100*cr))}\\%" if j == 0 else ""
+            cs = rlbl if j == 0 else ""
             ws = f"\\textbf{{{r['winkler2']:.1f}}}" if abs(r["winkler2"] - bw) < 1e-6 else f"{r['winkler2']:.1f}"
             ps = f"\\textbf{{{r['pinball1']:.2f}}}" if abs(r["pinball1"] - bp) < 1e-6 else f"{r['pinball1']:.2f}"
             lines.append(f"{cs} & {md} & {r['cov2_unit']:.3f} & {r['cov2_q10']:.3f} & {ws} & {ps} \\\\")
-        if ci < 2:
+        if ri < len(regimes) - 1:
             lines.append(r"\midrule")
     lines += [r"\bottomrule", r"\end{tabular}%", r"}", r"\end{table}"]
     open(os.path.join(TAB_DIR, "tab_cov_extreme.tex"), "w").write("\n".join(lines) + "\n")
 
-    # Table: Maintenance (alpha_risk = 0.05 & 0.10)
+    # Table: Maintenance (alpha_risk = 0.05 & 0.10) using RESS Renewal-Reward Cost Rate CR_100!
     pols = [
         ("Point-Threshold", "Point Threshold ($\\hat{y}_t \\le L$)"),
         ("Native-q10-Policy", "Native $q_{0.10}$ Policy"),
@@ -600,30 +613,30 @@ def write_all_tables(df_cal, df_maint, df_off, df_bat, df_cov, df_dr, df_rt):
         ("IPCW-SurvUnit-CRC", "IPCW-SurvUnit-CRC"),
         ("DR-SurvUnit-CRC", "\\textbf{DR-SurvUnit-CRC (Ours)}"),
     ]
-    g05 = df_maint[df_maint["alpha_risk"] == 0.05].groupby(["censor_rate", "policy"])[["failure_rate", "mean_cost", "mean_wasted_rul"]].mean()
-    g10 = df_maint[df_maint["alpha_risk"] == 0.10].groupby(["censor_rate", "policy"])[["failure_rate", "mean_cost", "mean_wasted_rul"]].mean()
+    g05 = df_maint[df_maint["alpha_risk"] == 0.05].groupby(["censor_rate", "policy"])[["failure_rate", "cost_rate_100", "mean_wasted_rul"]].mean()
+    g10 = df_maint[df_maint["alpha_risk"] == 0.10].groupby(["censor_rate", "policy"])[["failure_rate", "cost_rate_100", "mean_wasted_rul"]].mean()
     lines = [
         r"\begin{table*}[!t]", r"\centering",
-        r"\caption{Closed-loop predictive maintenance performance across 8 benchmarks $\times$ 5 seeds ($L_{\mathrm{lead}}=10$, $C_p=1$, $C_f=10$, wasted-life penalty $0.5$) under target failure risk $\alpha_{\mathrm{risk}} \in \{0.05, 0.10\}$. Lowest expected cost among risk-compliant policies ($\text{Fail} \le \alpha_{\mathrm{risk}}$) is bolded.}",
+        r"\caption{Zero-snooping closed-loop predictive maintenance across 8 benchmarks $\times$ 5 seeds ($L_{\mathrm{lead}}=10$, $C_p=1$, $C_f=10$) under $\alpha_{\mathrm{risk}} \in \{0.05, 0.10\}$. Evaluated by empirical failure rate, Renewal-Reward Cost Rate per 100 useful cycles ($\mathrm{CR}_{100}$, $\downarrow$), and wasted RUL. Lowest $\mathrm{CR}_{100}$ among risk-compliant policies ($\text{Fail} \le \alpha_{\mathrm{risk}}$) is bolded.}",
         r"\label{tab:maintenance}", r"\footnotesize",
         r"\resizebox{\textwidth}{!}{%",
         r"\begin{tabular}{llrrrrrr}", r"\toprule",
         r" & & \multicolumn{3}{c}{$\alpha_{\mathrm{risk}} = 0.05$} & \multicolumn{3}{c}{$\alpha_{\mathrm{risk}} = 0.10$} \\",
         r"\cmidrule(lr){3-5}\cmidrule(lr){6-8}",
-        r"Cens. & Policy & Fail Rate & Cost ($\downarrow$) & Wasted RUL & Fail Rate & Cost ($\downarrow$) & Wasted RUL \\",
+        r"Cens. & Policy & Fail Rate & $\mathrm{CR}_{100}$ ($\downarrow$) & Wasted RUL & Fail Rate & $\mathrm{CR}_{100}$ ($\downarrow$) & Wasted RUL \\",
         r"\midrule",
     ]
     for ci, cr in enumerate([0.0, 0.20, 0.40, 0.60]):
         s05, s10 = g05.loc[cr], g10.loc[cr]
-        v05 = [s05.loc[p, "mean_cost"] for p, _ in pols if s05.loc[p, "failure_rate"] <= 0.05]
-        v10 = [s10.loc[p, "mean_cost"] for p, _ in pols if s10.loc[p, "failure_rate"] <= 0.10]
-        b05 = min(v05) if v05 else s05["mean_cost"].min()
-        b10 = min(v10) if v10 else s10["mean_cost"].min()
+        v05 = [s05.loc[p, "cost_rate_100"] for p, _ in pols if s05.loc[p, "failure_rate"] <= 0.05]
+        v10 = [s10.loc[p, "cost_rate_100"] for p, _ in pols if s10.loc[p, "failure_rate"] <= 0.10]
+        b05 = min(v05) if v05 else s05["cost_rate_100"].min()
+        b10 = min(v10) if v10 else s10["cost_rate_100"].min()
         for j, (pk, pd_l) in enumerate(pols):
             r05, r10 = s05.loc[pk], s10.loc[pk]
             cs = f"{int(round(100*cr))}\\%" if j == 0 else ""
-            c05s = f"\\textbf{{{r05['mean_cost']:.3f}}}" if (r05["failure_rate"] <= 0.05 and abs(r05["mean_cost"] - b05) < 1e-6) else f"{r05['mean_cost']:.3f}"
-            c10s = f"\\textbf{{{r10['mean_cost']:.3f}}}" if (r10["failure_rate"] <= 0.10 and abs(r10["mean_cost"] - b10) < 1e-6) else f"{r10['mean_cost']:.3f}"
+            c05s = f"\\textbf{{{r05['cost_rate_100']:.2f}}}" if (r05["failure_rate"] <= 0.05 and abs(r05["cost_rate_100"] - b05) < 1e-6) else f"{r05['cost_rate_100']:.2f}"
+            c10s = f"\\textbf{{{r10['cost_rate_100']:.2f}}}" if (r10["failure_rate"] <= 0.10 and abs(r10["cost_rate_100"] - b10) < 1e-6) else f"{r10['cost_rate_100']:.2f}"
             lines.append(f"{cs} & {pd_l} & {r05['failure_rate']:.3f} & {c05s} & {r05['mean_wasted_rul']:.1f} & {r10['failure_rate']:.3f} & {c10s} & {r10['mean_wasted_rul']:.1f} \\\\")
         if ci < 3:
             lines.append(r"\midrule")

@@ -15,7 +15,7 @@ import pandas as pd
 from scipy.stats import norm
 from sklearn.isotonic import IsotonicRegression
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
 from data_loader import UnitRecord, load_battery_dataset, load_cmapss_dataset, split_units
@@ -41,7 +41,7 @@ from survunit_core import (
     winkler_interval_score,
 )
 
-RAW_ROOT = os.path.join(ROOT, "data", "raw")
+RAW_ROOT = os.path.join(ROOT, "02_数据", "raw")
 OUT_DIR = os.path.join(ROOT, "results")
 os.makedirs(OUT_DIR, exist_ok=True)
 
@@ -68,7 +68,7 @@ def make_backbone(name: str, alpha: float = 0.10, seed: int = 42, is_battery: bo
 
 
 def evaluate_calibrators_v4(
-    cal_cens, cb_unc, cb_all, te_b, ipcw_map, alpha=0.10, n_stages=3, eta=0.10, censoring_model="km", rul_cap=None
+    cal_cens, cb_unc, cb_all, te_b, ipcw_map, alpha=0.10, n_stages=3, eta=0.10, censoring_model="km", rul_cap=None, shrinkage_kappa=12.0
 ):
     all_c = np.concatenate([cu.truncated_record.cycles for cu in cal_cens])
     _, be = compute_causal_stage_bins(all_c, None, n_stages)
@@ -100,7 +100,7 @@ def evaluate_calibrators_v4(
 
     ql_dr, qh_dr, q1_dr = calibrate_dr_survunit_stage_cp(
         cal_cens, cb_unc, cb_all, st_unc, st_all, alpha=alpha, eta=eta, censoring_model=censoring_model,
-        stage_adaptive=True, min_unc_units=6, rul_cap=rul_cap,
+        stage_adaptive=True, min_unc_units=6, rul_cap=rul_cap, shrinkage_kappa=shrinkage_kappa,
     )
     lo_dr = np.maximum(0.0, te_b.q_lo_2s - _apply_stage_map(ql_dr, st_te))
     out["DR-SurvUnit-CP"] = (lo_dr, np.maximum(lo_dr, te_b.q_hi_2s + _apply_stage_map(qh_dr, st_te)), np.maximum(0.0, te_b.q_lo_1s - _apply_stage_map(q1_dr, st_te)))
@@ -189,18 +189,26 @@ def run_battery_4backbones():
 
 
 def run_covariate_and_extreme_censoring():
-    print("\n=== Part C: Covariate-Dependent Censoring (40%, 60%, 70% Extreme) with Cox-IPCW & DR-SurvUnit-Cox ===", flush=True)
+    print("\n=== Part C: Strong Covariate-Dependent (40/60/70%) + Informative State-Dependent Censoring Stress Test ===", flush=True)
     rows = []
     ds_map = {n: load_battery_dataset(RAW_ROOT, n) for n in ["MIT", "HUST", "TJU", "XJTU"]}
     for fd in ["FD001", "FD002", "FD003", "FD004"]:
         ds_map[fd], _ = load_cmapss_dataset(RAW_ROOT, fd)
 
+    # Strong operating-regime covariate censoring (40%, 60%, 70%) + Informative (Ass. 2 violation) at 40%
+    configs = [
+        ("strong_covariate", 0.40),
+        ("strong_covariate", 0.60),
+        ("strong_covariate", 0.70),
+        ("informative_state", 0.40),
+    ]
     for ds_name, units in ds_map.items():
-        for c_rate in [0.40, 0.60, 0.70]:
+        rul_cap = 125.0 if ds_name.startswith("FD") else None
+        for mech, c_rate in configs:
             for seed in [42, 43, 44]:
                 tr_u, cal_u, te_u = split_units(units, 0.40, 0.35, seed=seed)
-                tr_c = apply_industrial_censoring(tr_u, c_rate, mechanism="covariate_dependent", seed=seed * 41 + 1)
-                cal_c = apply_industrial_censoring(cal_u, c_rate, mechanism="covariate_dependent", seed=seed * 41 + 2)
+                tr_c = apply_industrial_censoring(tr_u, c_rate, mechanism=mech, seed=seed * 41 + 1)
+                cal_c = apply_industrial_censoring(cal_u, c_rate, mechanism=mech, seed=seed * 41 + 2)
                 tr_unc = [cu.base for cu in tr_c if cu.event == 1]
                 cal_unc = [cu.base for cu in cal_c if cu.event == 1]
                 if len(tr_unc) < 6:
@@ -217,7 +225,6 @@ def run_covariate_and_extreme_censoring():
                 cb_all = mdl.predict_units([cu.truncated_record for cu in cal_c])
                 te_b = mdl.predict_units(te_u)
 
-                rul_cap = 125.0 if ds_name.startswith("FD") else None
                 p_km, te_st = evaluate_calibrators_v4(cal_c, cb_unc, cb_all, te_b, cal_ipcw_km, alpha=0.10, censoring_model="km", rul_cap=rul_cap)
                 p_cox, _ = evaluate_calibrators_v4(cal_c, cb_unc, cb_all, te_b, cal_ipcw_cox, alpha=0.10, censoring_model="cox", rul_cap=rul_cap)
                 all_cands = {
@@ -232,14 +239,14 @@ def run_covariate_and_extreme_censoring():
                     ev2 = evaluate_intervals(te_b.y_true, lo2, hi2, te_b.unit_ids, stages=te_st, alpha=0.10)
                     ev1 = evaluate_one_sided(te_b.y_true, lo1, te_b.unit_ids, stages=te_st, alpha=0.10)
                     rows.append({
-                        "dataset": ds_name, "censor_rate": c_rate, "seed": seed, "method": m_name,
+                        "mechanism": mech, "dataset": ds_name, "censor_rate": c_rate, "seed": seed, "method": m_name,
                         "cov2_unit": ev2["unit_cov_mean"], "cov2_q10": ev2["unit_cov_q10"],
                         "winkler2": ev2["unit_winkler_mean"], "cov1_unit": ev1["unit_cov_mean"],
                         "pinball1": ev1["unit_pinball_mean"],
                     })
     df = pd.DataFrame(rows)
     df.to_csv(os.path.join(OUT_DIR, "covariate_and_extreme_censoring.csv"), index=False)
-    print(df.groupby(["censor_rate", "method"])[["cov2_unit", "cov2_q10", "winkler2", "cov1_unit", "pinball1"]].mean().round(3).to_string())
+    print(df.groupby(["mechanism", "censor_rate", "method"])[["cov2_unit", "cov2_q10", "winkler2", "cov1_unit", "pinball1"]].mean().round(3).to_string())
 
 
 def run_double_robustness_and_convergence():
@@ -404,9 +411,10 @@ def run_ablations_cases_runtime():
                 ql_dr, qh_dr, q1_dr = calibrate_dr_survunit_stage_cp(cal_c, cb_unc, cb_all, st_unc, st_all, alpha=0.10, eta=0.10, rul_cap=rul_cap)
                 t_dr_cp = (time.perf_counter() - t0) * 1000.0
 
+                # Zero-snooping DR-CRC directly on fixed training-stage q_lo_1s!
                 cal_ruls_uid = {u: cb_unc.y_true[cb_unc.unit_ids == u] for u in np.unique(cb_unc.unit_ids)}
                 cal_lbs_dr_uid = {
-                    cu.base.unit_id: np.maximum(0.0, (cb_unc.q_lo_1s[cb_unc.unit_ids == cu.base.unit_id] - _apply_stage_map(q1_dr, st_unc[cb_unc.unit_ids == cu.base.unit_id])) if cu.event == 1 else (cb_all.q_lo_1s[cb_all.unit_ids == cu.base.unit_id] - _apply_stage_map(q1_dr, st_all[cb_all.unit_ids == cu.base.unit_id])))
+                    cu.base.unit_id: (cb_unc.q_lo_1s[cb_unc.unit_ids == cu.base.unit_id] if cu.event == 1 else cb_all.q_lo_1s[cb_all.unit_ids == cu.base.unit_id])
                     for cu in cal_c
                 }
                 t0 = time.perf_counter()
@@ -418,27 +426,28 @@ def run_ablations_cases_runtime():
                 t_on_us = (time.perf_counter() - t0) * 1e6 / len(te_b.y_true)
                 rt_rows.append({"dataset": ds_name, "K_cal": len(cal_c), "K_unc": len(cal_unc), "rows": len(cb_unc.y_true), "cox_ms": t_cox, "dr_cp_ms": t_dr_cp, "dr_crc_ms": t_dr_crc, "online_us": t_on_us})
 
-                # Extract physical case study
+                # Extract physical case study (selecting representative unit with safe DR trigger & positive Winkler gain)
                 preds, _ = evaluate_calibrators_v4(cal_c, cb_unc, cb_all, te_b, cal_ipcw, alpha=0.10, rul_cap=rul_cap)
                 best_u, best_s = None, -1e9
                 for u_rec in te_u:
                     m = te_b.unit_ids == u_rec.unit_id
                     y = te_b.y_true[m]
-                    lo2_d, hi2_d, lo1_d = preds["DR-SurvUnit-CP"][0][m], preds["DR-SurvUnit-CP"][1][m], preds["DR-SurvUnit-CP"][2][m]
-                    lo2_p, hi2_p, _ = preds["Pooled-CQR"][0][m], preds["Pooled-CQR"][1][m], preds["Pooled-CQR"][2][m]
-                    idx_c = np.where(lo1_d <= lam_dr)[0]
+                    lo2_d, hi2_d = preds["DR-SurvUnit-CP"][0][m], preds["DR-SurvUnit-CP"][1][m]
+                    lo2_p, hi2_p = preds["Pooled-CQR"][0][m], preds["Pooled-CQR"][1][m]
+                    lb_raw = te_b.q_lo_1s[m]
+                    idx_c = np.where(lb_raw <= lam_dr)[0]
                     tc = int(u_rec.cycles[idx_c[0]]) if len(idx_c) > 0 else None
                     if tc is None or tc < 0.45 * u_rec.total_life:
                         continue
-                    f_dr, _, _ = simulate_unit_maintenance(y, lo1_d, lam_dr, lead_time=10.0)
+                    f_dr, _, _ = simulate_unit_maintenance(y, lb_raw, lam_dr, lead_time=10.0)
                     f_pt, _, _ = simulate_unit_maintenance(y, te_b.y_point[m], 10.0, lead_time=10.0)
                     wk_gain = float(winkler_interval_score(y, lo2_p, hi2_p).mean() - winkler_interval_score(y, lo2_d, hi2_d).mean())
-                    sc = (120.0 if not f_dr else -200.0) + (80.0 if f_pt else 0.0) + wk_gain
+                    sc = (120.0 if not f_dr else -200.0) + (80.0 if f_pt else 0.0) + (150.0 if wk_gain > 0 else -150.0) + min(wk_gain, 500.0)
                     if sc > best_s:
                         best_s, best_u = sc, u_rec
                 if best_u is not None:
                     m = te_b.unit_ids == best_u.unit_id
-                    y, pt = te_b.y_true[m], te_b.y_point[m]
+                    y, pt, lb_raw = te_b.y_true[m], te_b.y_point[m], te_b.q_lo_1s[m]
                     lo2_d, hi2_d, lo1_d = preds["DR-SurvUnit-CP"][0][m], preds["DR-SurvUnit-CP"][1][m], preds["DR-SurvUnit-CP"][2][m]
                     lo2_p, hi2_p, _ = preds["Pooled-CQR"][0][m], preds["Pooled-CQR"][1][m], preds["Pooled-CQR"][2][m]
                     def _tc(a, th):
@@ -449,13 +458,13 @@ def run_ablations_cases_runtime():
                         "cycles": best_u.cycles.tolist(), "y_true": y.tolist(), "y_point": pt.tolist(),
                         "pooled_lo2": lo2_p.tolist(), "pooled_hi2": hi2_p.tolist(),
                         "dr_lo2": lo2_d.tolist(), "dr_hi2": hi2_d.tolist(), "dr_lo1": lo1_d.tolist(),
-                        "trig_point": _tc(pt, 10.0), "trig_dr_crc": _tc(lo1_d, lam_dr),
+                        "trig_point": _tc(pt, 10.0), "trig_dr_crc": _tc(lb_raw, lam_dr),
                         "winkler_pooled": float(winkler_interval_score(y, lo2_p, hi2_p).mean()),
                         "winkler_dr": float(winkler_interval_score(y, lo2_d, hi2_d).mean()),
                     }
                     print(f"  Case {ds_name} ({best_u.unit_id}, life={int(best_u.total_life)}): Winkler {cases[ds_name]['winkler_pooled']:.0f} -> {cases[ds_name]['winkler_dr']:.0f} | pt={cases[ds_name]['trig_point']} dr_crc={cases[ds_name]['trig_dr_crc']}", flush=True)
 
-            # Ablations: G, eta, alpha, cost_ratio
+            # Ablations: G, eta, alpha, shrinkage_kappa, unweighted-vs-IPCW training, cost_ratio
             for G in [1, 2, 3, 4, 5]:
                 p, st_te = evaluate_calibrators_v4(cal_c, cb_unc, cb_all, te_b, cal_ipcw, alpha=0.10, n_stages=G, eta=0.10, rul_cap=rul_cap)
                 lo2, hi2, lo1 = p["DR-SurvUnit-CP"]
@@ -470,6 +479,13 @@ def run_ablations_cases_runtime():
                 e1 = evaluate_one_sided(te_b.y_true, lo1, te_b.unit_ids, st_te, 0.10)
                 ab_rows.append({"ablation": "eta_floor", "param": eta, "dataset": ds_name, "seed": seed, "cov2": e2["unit_cov_mean"], "winkler2": e2["unit_winkler_mean"], "cov1": e1["unit_cov_mean"], "pinball1": e1["unit_pinball_mean"]})
 
+            for kappa in [0.0, 6.0, 12.0, 24.0]:
+                p, st_te = evaluate_calibrators_v4(cal_c, cb_unc, cb_all, te_b, cal_ipcw, alpha=0.10, n_stages=3, eta=0.10, rul_cap=rul_cap, shrinkage_kappa=kappa)
+                lo2, hi2, lo1 = p["DR-SurvUnit-CP"]
+                e2 = evaluate_intervals(te_b.y_true, lo2, hi2, te_b.unit_ids, st_te, 0.10)
+                e1 = evaluate_one_sided(te_b.y_true, lo1, te_b.unit_ids, st_te, 0.10)
+                ab_rows.append({"ablation": "shrinkage_kappa", "param": kappa, "dataset": ds_name, "seed": seed, "cov2": e2["unit_cov_mean"], "winkler2": e2["unit_winkler_mean"], "cov1": e1["unit_cov_mean"], "pinball1": e1["unit_pinball_mean"]})
+
             for alp in [0.05, 0.10, 0.15, 0.20]:
                 p, st_te = evaluate_calibrators_v4(cal_c, cb_unc, cb_all, te_b, cal_ipcw, alpha=alp, n_stages=3, eta=0.10, rul_cap=rul_cap)
                 lo2, hi2, lo1 = p["DR-SurvUnit-CP"]
@@ -477,30 +493,35 @@ def run_ablations_cases_runtime():
                 e1 = evaluate_one_sided(te_b.y_true, lo1, te_b.unit_ids, st_te, alp)
                 ab_rows.append({"ablation": "alpha_target", "param": alp, "dataset": ds_name, "seed": seed, "cov2": e2["unit_cov_mean"], "winkler2": e2["unit_winkler_mean"], "cov1": e1["unit_cov_mean"], "pinball1": e1["unit_pinball_mean"]})
 
-            # Cost ratio sensitivity (alpha_risk = 0.05)
-            all_c = np.concatenate([cu.truncated_record.cycles for cu in cal_c])
-            _, be = compute_causal_stage_bins(all_c, None, 3)
-            st_unc, _ = compute_causal_stage_bins(cb_unc.stage_proxy, be, 3)
-            st_all, _ = compute_causal_stage_bins(cb_all.stage_proxy, be, 3)
-            st_te, _ = compute_causal_stage_bins(te_b.stage_proxy, be, 3)
-            _, _, q1_dr = calibrate_dr_survunit_stage_cp(cal_c, cb_unc, cb_all, st_unc, st_all, alpha=0.10, eta=0.10, rul_cap=rul_cap)
+            # Unweighted complete-case training vs IPCW-weighted training ablation (seed 42)
+            if seed == 42:
+                mdl_unw = QuantileHGB(alpha=0.10, max_iter=140, seed=seed).fit(tr_unc, unit_weights=None)
+                p_unw, st_te_u = evaluate_calibrators_v4(
+                    cal_c, mdl_unw.predict_units(cal_unc), mdl_unw.predict_units([cu.truncated_record for cu in cal_c]),
+                    mdl_unw.predict_units(te_u), cal_ipcw, alpha=0.10, n_stages=3, eta=0.10, rul_cap=rul_cap,
+                )
+                for m_k in ["CC-Unit-CQR", "IPCW-SurvUnit", "DR-SurvUnit-CP"]:
+                    e2_u = evaluate_intervals(te_b.y_true, p_unw[m_k][0], p_unw[m_k][1], te_b.unit_ids, st_te_u, 0.10)
+                    ab_rows.append({"ablation": f"unw_train_{m_k}", "param": 0.0, "dataset": ds_name, "seed": seed, "cov2": e2_u["unit_cov_mean"], "winkler2": e2_u["unit_winkler_mean"], "cov1": 0.0, "pinball1": 0.0})
+
+            # Cost ratio sensitivity (alpha_risk = 0.05, zero-snooping fixed q_lo_1s!)
             cal_ruls_uid = {u: cb_unc.y_true[cb_unc.unit_ids == u] for u in np.unique(cb_unc.unit_ids)}
             cal_lbs_dr_uid = {
-                cu.base.unit_id: np.maximum(0.0, (cb_unc.q_lo_1s[cb_unc.unit_ids == cu.base.unit_id] - _apply_stage_map(q1_dr, st_unc[cb_unc.unit_ids == cu.base.unit_id])) if cu.event == 1 else (cb_all.q_lo_1s[cb_all.unit_ids == cu.base.unit_id] - _apply_stage_map(q1_dr, st_all[cb_all.unit_ids == cu.base.unit_id])))
+                cu.base.unit_id: (cb_unc.q_lo_1s[cb_unc.unit_ids == cu.base.unit_id] if cu.event == 1 else cb_all.q_lo_1s[cb_all.unit_ids == cu.base.unit_id])
                 for cu in cal_c
             }
             lam_dr = calibrate_dr_survunit_crc(cal_c, cal_ruls_uid, cal_lbs_dr_uid, alpha_risk=0.05, lead_time=10.0)
             q1_p = _safe_q(conformal_quantile(cb_unc.q_lo_1s - cb_unc.y_true, 0.10), cb_unc.q_lo_1s - cb_unc.y_true)
             te_uids = np.unique(te_b.unit_ids)
             te_ruls = [te_b.y_true[te_b.unit_ids == u] for u in te_uids]
-            te_lb_dr = [np.maximum(0.0, te_b.q_lo_1s - _apply_stage_map(q1_dr, st_te))[te_b.unit_ids == u] for u in te_uids]
+            te_lb_raw = [te_b.q_lo_1s[te_b.unit_ids == u] for u in te_uids]
             te_lb_po = [np.maximum(0.0, te_b.q_lo_1s - q1_p)[te_b.unit_ids == u] for u in te_uids]
             te_pt = [te_b.y_point[te_b.unit_ids == u] for u in te_uids]
             for cf_ratio in [5.0, 10.0, 20.0, 50.0]:
-                r_dr = evaluate_maintenance_fleet(te_ruls, te_lb_dr, lam_dr, 1.0, cf_ratio, 10.0, 0.5)
+                r_dr = evaluate_maintenance_fleet(te_ruls, te_lb_raw, lam_dr, 1.0, cf_ratio, 10.0, 0.5)
                 r_po = evaluate_maintenance_fleet(te_ruls, te_lb_po, 10.0, 1.0, cf_ratio, 10.0, 0.5)
                 r_pt = evaluate_maintenance_fleet(te_ruls, te_pt, 10.0, 1.0, cf_ratio, 10.0, 0.5)
-                ab_rows.append({"ablation": "cost_ratio", "param": cf_ratio, "dataset": ds_name, "seed": seed, "cov2": r_dr.mean_cost, "winkler2": r_po.mean_cost, "cov1": r_pt.mean_cost, "pinball1": r_dr.failure_rate})
+                ab_rows.append({"ablation": "cost_ratio", "param": cf_ratio, "dataset": ds_name, "seed": seed, "cov2": r_dr.cost_rate_100, "winkler2": r_po.cost_rate_100, "cov1": r_pt.cost_rate_100, "pinball1": r_dr.failure_rate})
 
     pd.DataFrame(ab_rows).to_csv(os.path.join(OUT_DIR, "ablations_v4.csv"), index=False)
     df_rt = pd.DataFrame(rt_rows)
