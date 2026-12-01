@@ -8,11 +8,12 @@
 All backbones produce both:
 - central two-sided quantiles (q_lo_2s at alpha/2, y_med at 0.50, q_hi_2s at 1 - alpha/2), AND
 - safety-critical one-sided lower quantile (q_lo_1s at alpha),
-and run cleanly and reproducibly on Apple Silicon M4.
+and run cleanly and reproducibly across CPU and GPU platforms (`SURVUNIT_DEVICE` env override; defaults to `"cpu"` for safe multiprocessing).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -112,7 +113,7 @@ def build_sequence_windows(
 # ---------------------------------------------------------------------------
 
 class QuantileHGB:
-    def __init__(self, alpha: float = 0.10, max_iter: int = 180, max_depth: int = 6, seed: int = 42):
+    def __init__(self, alpha: float = 0.10, max_iter: int = 140, max_depth: int = 6, seed: int = 42):
         self.alpha = alpha
         self.m_med = HistGradientBoostingRegressor(
             loss="quantile", quantile=0.50, max_iter=max_iter,
@@ -192,6 +193,7 @@ class DeepEnsembleMLP:
         self.batch_size = batch_size
         self.lr = lr
         self.seed = seed
+        self.device = torch.device(os.environ.get("SURVUNIT_DEVICE", "cpu"))
         self.scaler: Optional[StandardScaler] = None
         self.y_scale: float = 1.0
         self.models: List[_HeteroMLP] = []
@@ -202,16 +204,16 @@ class DeepEnsembleMLP:
         Xs = np.clip(self.scaler.transform(X), -10.0, 10.0).astype(np.float32)
         self.y_scale = max(float(np.std(y)), 1.0)
         ys = (y / self.y_scale).astype(np.float32)
-        sw_t = torch.tensor(sw.astype(np.float32))
-        Xt = torch.tensor(Xs)
-        yt = torch.tensor(ys)
+        sw_t = torch.tensor(sw.astype(np.float32), device=self.device)
+        Xt = torch.tensor(Xs, device=self.device)
+        yt = torch.tensor(ys, device=self.device)
 
         self.models = []
         n = len(Xs)
         for m in range(self.n_members):
             torch.manual_seed(self.seed + 101 * m)
             rng = np.random.default_rng(self.seed + 101 * m)
-            net = _HeteroMLP(Xs.shape[1], self.hidden)
+            net = _HeteroMLP(Xs.shape[1], self.hidden).to(self.device)
             opt = torch.optim.AdamW(net.parameters(), lr=self.lr, weight_decay=1e-4)
             net.train()
             for _ in range(self.epochs):
@@ -233,13 +235,13 @@ class DeepEnsembleMLP:
     def predict_units(self, units: List[UnitRecord]) -> DualPredictionBundle:
         X, y, uids, cycs, _ = stack_units_weighted(units, None)
         Xs = np.clip(self.scaler.transform(X), -10.0, 10.0).astype(np.float32)
-        Xt = torch.tensor(Xs)
+        Xt = torch.tensor(Xs, device=self.device)
         mus, vars_ = [], []
         with torch.no_grad():
             for net in self.models:
                 mu, lv = net(Xt)
-                mus.append(mu.numpy() * self.y_scale)
-                vars_.append(np.exp(lv.numpy()) * (self.y_scale ** 2))
+                mus.append(mu.detach().cpu().numpy() * self.y_scale)
+                vars_.append(np.exp(lv.detach().cpu().numpy()) * (self.y_scale ** 2))
         mus_arr = np.stack(mus, axis=0)
         vars_arr = np.stack(vars_, axis=0)
         mean = np.maximum(0.0, mus_arr.mean(axis=0))
@@ -321,7 +323,7 @@ class CNNGRUQuantile:
         self.scaler: Optional[StandardScaler] = None
         self.y_scale: float = 1.0
         self.net: Optional[_CNNGRUNet] = None
-        self.device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+        self.device = torch.device(os.environ.get("SURVUNIT_DEVICE", "cpu"))
 
     def fit(self, train_units: List[UnitRecord], unit_weights: Optional[Dict[str, float]] = None) -> "CNNGRUQuantile":
         seqs, y, _, _, sw, self.scaler = build_sequence_windows(
@@ -421,7 +423,7 @@ class BiLSTMQuantile:
         self.scaler: Optional[StandardScaler] = None
         self.y_scale: float = 1.0
         self.net: Optional[_BiLSTMAttnNet] = None
-        self.device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+        self.device = torch.device(os.environ.get("SURVUNIT_DEVICE", "cpu"))
 
     def fit(self, train_units: List[UnitRecord], unit_weights: Optional[Dict[str, float]] = None) -> "BiLSTMQuantile":
         seqs, y, _, _, sw, self.scaler = build_sequence_windows(

@@ -1,75 +1,70 @@
-# DR-SurvUnit-PHM: Doubly-Robust Martingale-Augmented Conformal Prognostics and Risk-Controlled Maintenance
+# SurvUnit-PHM: Doubly-Robust Martingale-Augmented Conformal Prognostics and Risk-Controlled Maintenance for Right-Censored Degradation Systems
 
-Official companion repository for the manuscript:
+Companion software and reproducible benchmark archive (`v22.7`) for:
 
-> **Doubly-Robust Martingale-Augmented Conformal Prognostics and Risk-Controlled Maintenance for Right-Censored Degradation Systems**  
-> **Delin Bao**  
-> School of Mathematics and Statistics, Yunnan University, Kunming 650500, China  
-> Contact: `delinbao@stu.ynu.edu.cn`
+> **Delin Bao**, *"Doubly-Robust Martingale-Augmented Conformal Prognostics and Risk-Controlled Maintenance for Right-Censored Degradation Systems"*, targeting *Reliability Engineering & System Safety* (Elsevier).
 
 ---
 
-## Core Innovations (v6 — CAR & Full-Fleet Submission Release)
+## Overview & Key Capabilities
 
-Operational prognostics and health management (PHM) fleets violate two central assumptions of standard conformal prediction: (i) longitudinal measurements are serially correlated within assets rather than cycle-exchangeable, and (ii) 30%–70% of field assets are right-censored prior to failure—often dynamically triggered by deteriorating online health indicators. This repository implements **DR-SurvUnit-CP** and **DR-SurvUnit-CRC**:
+Field prognostics and health management (PHM) repositories exhibit intra-asset serial dependence and 30%–70% right-censoring. **SurvUnit-PHM** exploits two strictly observable pre-censoring signals on censored calibration units ($\Delta_k = 0$)—observable sensor prefixes ($Y_{k,t} \ge \min(C_k - t, R_{\max})$) and observable safe replacement triggers ($\tau_k(\lambda) \le C_k - L_{\mathrm{lead}}$)—while explicitly separating exact finite-sample guarantees from doubly-robust approximations:
 
-1. **Strict 5-Fold Cross-Fitted Martingale AIPCW under Longitudinal CAR (`martingale_aipcw_unit_values`):** Retains all $K$ historical units (both run-to-failure and right-censored) under generalized Sequential Ignorability / Coarsening at Random ($d\Lambda^*_C(u \mid \mathcal{F}_{k,u^-}, E_k, \mathbf{X}_k) = d\Lambda^*_C(u \mid \mathcal{F}_{k,u^-})$). Both nuisance models $(\hat{G}^{(-v)}, \hat{m}^{(-v)})$ are strictly out-of-fold cross-fitted, satisfying exact discrete telescoping ($\psi^{\mathrm{DR}}_k(1; \hat{G}, 1) \equiv 1$ to $\sim 10^{-15}$) and deterministic boundedness $|\psi^{\mathrm{DR}}_k| \le 2\eta^{-1}$.
-2. **Three Censoring Backends — KM, PCA-Cox, and Time-Varying Causal-Health CAR Cox (`DynamicCoxCensoringModel`):** Supports nonparametric Kaplan–Meier, PCA-compressed $L_2$-regularized static Cox PH (`CoxCensoringModel`), and an analytic-gradient **time-varying causal-health Cox model** (`DynamicCoxCensoringModel`, fitting in `3.7–7.3 ms`) conditioned on strictly causal online health states $\Phi_k(t_{(j)})$, alongside prefix-constrained upper-tail bounds ($Y^{\min}_{k,t}(u)=\min(u-t, R_{\max})$), full-fleet Ratio-AIPCW causal life-stage shrinkage ($\kappa=12$), and $L_\infty$-contractive PAV isotonic projection.
-3. **Zero-Snooping Full-Fleet Maintenance Control (`DR-SurvUnit-CRC`, Theorem 4):** Calibrates the replacement trigger directly on fixed training-stage lower quantile trajectories $\hat{q}^{\mathrm{lo,1s}}_{k,t}$ (zero calibration snooping), leverages the $\mathcal{F}_u$-predictable partial-observability event $\{\tau_k(\lambda) \le u - L_{\mathrm{lead}}\} \implies \ell_k(\lambda)=0$, retains all $K$ exchangeable units via cross-fitted martingale AIPCW to eliminate small-sample cycle-1 replacement degeneracy, and minimizes the standard reliability-engineering Renewal-Reward Lifecycle Cost Rate ($\mathrm{CR}_{100}$).
+- **Exact Discrete Tied-Time Risk Sets & Strictly Causal `DynCox`**: Kaplan–Meier, $L_2$-regularized Breslow Cox PH (PCA-compressed when $n<150$), and time-varying causal-health `DynCox` censoring models use the exact discrete risk set $Y^C_k(t) = \mathbb{I}\{T_k > t \lor (T_k = t, \Delta_k = 0)\}$, scale and index dynamic covariates strictly on causal pre-jump cycles ($\le \min(T_k, \max_j t_{(j)})$) even on post-burn-in filtered slices, and evaluate out-of-fold outcome models $\hat{m}^{(-v)}_k(T_k)$ directly at each censored unit's actual censoring time $T_k$.
+- **Side-by-Side `strict_theory=True` vs. `strict_theory=False` Execution Modes**:
+  - `strict_theory=True` (**Strict Theory Mode**): Enforces explicit 1D finite strictly increasing `fixed_grid` and positive finite `fixed_tau` (validated whenever passed, even with `allow_unbounded_tau=True`) across all public entrypoints (rejecting invalid grids, non-finite/non-positive `fixed_tau`, and mismatched cached `_ctx`), data-independent random $V=5$ folds, `prefix_clip=False`, `tail_pi=False`, and exact empty-set fallback $\inf\emptyset = +\infty$.
+  - `strict_theory=False` (**Practical Finite-Fallback Mode**): $(\Delta_k, T_k)$-stratified folds, predictable observed-prefix constraint, optimistic boundary Tail-PI envelope, and finite grid fallback.
+- **Dual Partial-Observability Maintenance Controllers (Unified Continue-Operating Renewal Accounting on Uncapped Physical RUL)**:
+  - `calibrate_worstcase_po_crc` (**WC-PO-CRC**): Evaluates the exact continuous half-line infimum over $[L_{\mathrm{lead}}, \infty)$ via observed jump candidates to guarantee exact finite-sample marginal truncated risk control ($\le \alpha_{\mathrm{risk}}$ on $\{E_{K+1} - 1 \ge L_{\mathrm{lead}}\}$) and unconditional risk $\le \alpha_{\mathrm{risk}} + \mathbb{E}[\ell_{K+1}(+\infty)]$ under exchangeable units without CAR or positivity assumptions.
+  - `calibrate_dr_survunit_crc` (**DR-SurvUnit-CRC**): Cross-fitted martingale AIPCW maintenance rule for binary failure and continuous $[0, 1]$ shortfall severity losses (`inf(emptyset) = +inf` cycle-1 retirement), evaluated under exact physical time conservation $U_k + W_k \equiv E_k$ ($U_k = \tau_k + L_{\mathrm{lead}}$ on safe replacement, $U_k = E_k$ on failure) and unified calendar renewal cycle $T^{\mathrm{cyc}}_k = U_k + d_k$ for both $\mathrm{CR}_{100}$ and $A_{\mathrm{op}}$.
+- **Self-Contained Extensions**:
+  - Unnormalized-ratio doubly-orthogonal covariate shift (`calibrate_dr2_shift_stage_cp`, `calibrate_dr2_shift_tail`) validated on an exact 4-corner discrete bounded oracle and disjoint target adaptation pools on post-burn-in cycles $t \ge 10$ with cycle-aligned health indicators.
+  - Conservative longitudinal MNAR sensitivity upper bound built from single-step Fréchet–Hoeffding LP $b_{\mathrm{LP}}(\Gamma, m) = \min\{(1-\Gamma^{-1})m, (\Gamma-1)(1-m)\}$ and discrete-hazard-capped $b^*_{\mathrm{disc}}(\Gamma, m, h^{\mathrm{obs}})$ (`calibrate_gamma_robust_dr`), decoupled pure-IPCW vs. AIPCW point estimators, leak-free analytical-oracle evaluation, and predetermined integer-milestone survival landmarks (`calibrate_dr_survunit_landmark`).
+- **Leakage-Audited Protocols**:
+  - Pilot-frozen censoring (`apply_industrial_censoring(..., pilot_units=tr_units, pilot_seed=seed, strip_hidden_labels=True)`), masking all unobserved post-censoring RULs to `NaN`.
+  - Two-stage physically file-isolated pre-truncated NASA C-MAPSS loaders (`load_cmapss_native_calibration_only`, `load_cmapss_official_unlabeled`, and `attach_cmapss_isolated_eval_labels`), never opening `RUL_FD*.txt` during Stage 1 calibration and archiving full 64-character per-file SHA-256 digests (`sha256_train`, `sha256_test`, `sha256_rul`).
+  - Author-implemented same-information `KM-Prefix-Impute` baseline (`calibrate_km_prefix_impute_cqr`) using event-count-adaptive out-of-fold Kaplan–Meier ($V = \min(5, \max(2, K_u))$ for $K \ge 4$, full-sample fallback for $K < 4$), computing exact discrete tail-sum MRL $\sum_{u=c}^{t_{\max}-1}\hat{S}_E(u)/\hat{S}_E(c)$ plus geometric tail completion whenever $c < t_{\max}$ and $\hat{S}_E(c) > 10^{-12}$, and falling back to average-hazard geometric residual mean whenever $c \ge t_{\max}$ or $\hat{S}_E(c) \le 10^{-12}$, alongside internal `Matched-PAV-IPCW` ($G=3, \hat{m}\equiv 0$) comparator across all tables and figures.
 
 ---
 
-## Verified Benchmark Highlights (v6)
-
-Evaluated across **8 real-world benchmarks** (383 lithium-ion battery cells across MIT, HUST, TJU, XJTU; 1,416 NASA C-MAPSS turbofan engines including all 707 official right-censored test engines), **4 PHM backbones** (Quantile-HGB, Deep-Ensemble-MLP, 1D-CNN-GRU, BiLSTM-Attn), **9 calibration baselines** (including Candès et al. 2023 `CSA-Cutoff`), static covariate censoring up to **70%**, **dynamic health-triggered CAR censoring (40%–60%)**, and an **unobservable MNAR informative censoring stress test**:
-
-- **Heavy 40%–60% Censoring (8 benchmarks $\times$ 5 seeds):** Strict 5-fold cross-fitted `DR-SurvUnit-CP` achieves exact 0.899 coverage at 40% censoring and reduces strictly proper two-sided Winkler Score by **18.2%** vs. `CC-Unit-CQR` (`695.3 -> 568.7`), **16.8%** vs. `IPCW-SurvUnit` (`683.6 -> 568.7`), and **13.0%** vs. `CSA-Cutoff` (`654.0 -> 568.7`) at 60% censoring (paired Wilcoxon $p < 10^{-5}$ across $N=80$ folds), winning **7/8** engineering fleets and achieving the lowest one-sided Pinball Loss (`11.23` at 40%, `11.79` at 60%).
-- **Dynamic Health-Triggered CAR & MNAR Stress Tests (8 benchmarks $\times$ 3 seeds):** Under dynamic condition-based pull-off (`CAR-60%`), `DR-SurvUnit-DynCox` achieves the **lowest Winkler Score of all 7 methods (`428.1`)** with tight `0.914` coverage (`-15.3%` vs. CC `505.2`, `-11.2%` vs. IPCW-Cox `482.0`, `-9.4%` vs. Pooled-CQR `472.6`, `-3.7%` vs. static DR-Cox `444.8`). Under unobservable MNAR informative censoring (`Inf-40%`), `DR-SurvUnit-DynCox` again achieves the **lowest Winkler Score of all 7 methods (`382.9`)** (`-13.7%` vs. IPCW-Cox `443.5`, `-7.6%` vs. CC `414.1`). Under static covariate censoring (`Cov-40/60/70%`), `DR-SurvUnit-Cox` beats `DR-SurvUnit-KM` in **3/3** regimes (`480.0` overall lowest at 60%).
-- **Zero-Snooping Maintenance & Renewal-Reward Cost Rate $\mathrm{CR}_{100}$:** At $\alpha_{\mathrm{risk}}=0.05$, `DR-SurvUnit-CRC` achieves a **3/3 sweep across all censored regimes** (`CR_100 = 0.51 / 0.57 / 0.60`, beating even `Pooled-CQR` `0.64 / 0.58 / 0.61` and slashing `CR_100` by **96.1%–99.2%** vs. day-1-degenerate CC/IPCW `12.83 / 25.23 / 72.40`, with failure rates `2.7%–4.0% <= 5%` and wasted RUL cut by up to **77.5%**). At $\alpha_{\mathrm{risk}}=0.10$, `DR-SurvUnit-CRC` keeps failure rates strictly $\le 6.8\%$ and achieves the **lowest wasted RUL of all risk-compliant policies across every censored level** (`47.1 / 47.5 / 65.7`).
-- **2×2 Double-Robustness Misspecification Study (100 trials, 55% censoring):** Recovers nominal 90% coverage whenever *either* $\hat{G}$ or $\hat{m}$ is correct (`0.8930`, `0.9042`, `0.9023`) while cutting coverage variance by **25.5%** relative to well-specified pure IPCW.
-- **4-Backbone Sweep & Real-Time Deployment:** **4/4** Winkler sweep across battery fleets (`-7.8%` to `-9.5%` vs. IPCW), lowest Winkler on Q-HGB (`77.7`) and 1D-CNN-GRU (`70.9`) on official 707-engine NASA C-MAPSS, `3.7–7.3 ms` `DynCox` fitting, and **$0.05\,\mu\text{s}$/cycle** online deployment on a single CPU.
-
----
-
-## Repository Structure
+## Standalone Reproducibility (Zero External Path Dependency)
 
 ```text
 SurvUnit-PHM/
 ├── src/
-│   ├── survunit_core.py               # 5-fold KM/PCA-Cox/CAR DynCox, Martingale AIPCW, CSA-Cutoff, DR-CP & DR-CRC
-│   ├── phm_backbones.py               # Quantile-HGB, Deep-Ensemble-MLP, 1D-CNN-GRU, BiLSTM-Attn
-│   └── data_loader.py                 # Loaders for MIT, HUST, TJU, XJTU & NASA C-MAPSS FD001-FD004
-├── scripts/
-│   ├── run_survunit_main.py           # Exp 1: 8 datasets x 4 censoring rates (0-60%) x 5 seeds (160 folds)
-│   ├── run_survunit_deep_and_cases.py # Exp 2: 4-backbones, Cov-40/60/70% + CAR-40/60% + Inf-40%, 2x2 DR, ablations
-│   └── plot_and_tables_v4.py          # Generates all publication-grade vector PDF figures & booktabs tables
+│   ├── data_loader.py          # 8-fleet loader (capped + uncapped physical RUL, isolated C-MAPSS)
+│   ├── phm_backbones.py        # QuantileHGB, DeepEnsembleMLP, CNNGRUQuantile, BiLSTMQuantile
+│   └── survunit_core.py        # Core DR-SurvUnit-CP/Band, WC-PO-CRC, DR-CRC, DR2-Shift, MNAR LP
 ├── tests/
-│   └── test_survunit.py               # 12 mathematical & end-to-end verification tests (Theorems 1-4 + CAR + 4 backbones)
-├── results/                           # Complete verified v6 benchmark CSVs (6,146 rows, 0 NaNs) & case study JSON
-├── requirements.txt
-└── LICENSE                            # MIT License
+│   └── test_survunit.py        # 56 automated unit tests (tied-time KM/Cox, exact MRL, renewal closure, finite-tau DR-CRC, strict guards, Theorem 7)
+├── scripts/
+│   ├── run_v19_part1_core_and_strict.py       # Pilot-frozen main benchmark, matched ablation, bands, CRC
+│   ├── run_v19_part2_native_and_appendices.py # Isolated native C-MAPSS, exact 2x2 shift, leak-free MNAR
+│   ├── run_v19_part3_backbones_and_runtime.py # 4-backbone isolated evaluation & verified 3-stage latency
+│   ├── plot_and_tables_v19.py                 # Standalone generator: results/ -> paper_outputs/{tables,figures}/
+│   └── make_graphical_abstract.py             # Standalone generator: results/ -> paper_outputs/Graphical_Abstract*
+└── results/
+    └── v19_*.csv               # Verified benchmark archives (15 CSV files, zero duplicate rows)
 ```
 
----
-
-## Quick Start
-
+### 1. Run Full Unit Test Suite (`56/56` tests, no external data required)
 ```bash
-pip install -r requirements.txt
-
-# 1. Run all 12 mathematical & end-to-end verification tests
-pytest -v tests/test_survunit.py
-
-# 2. Regenerate all figures & LaTeX tables from included verified v6 results
-python scripts/plot_and_tables_v4.py
-
-# 3. (Optional) Re-run full experiments after placing raw datasets under data/raw/
-python scripts/run_survunit_main.py
-python scripts/run_survunit_deep_and_cases.py
+PYTHONPATH=src pytest tests/test_survunit.py -v
 ```
 
----
+### 2. Regenerate All 12 Automated LaTeX Tables & 4 Vector Figures from `results/` in Any Clean Clone
+```bash
+python scripts/plot_and_tables_v19.py
+python scripts/make_graphical_abstract.py
+```
+
+### 3. Re-Run Full Raw-Data Benchmark Suite (Point `SURVUNIT_DATA_ROOT` to Raw Datasets)
+```bash
+SURVUNIT_DATA_ROOT=/path/to/raw_datasets python scripts/run_v19_part1_core_and_strict.py --workers 16
+SURVUNIT_DATA_ROOT=/path/to/raw_datasets python scripts/run_v19_part2_native_and_appendices.py all --workers 16
+SURVUNIT_DATA_ROOT=/path/to/raw_datasets python scripts/run_v19_part3_backbones_and_runtime.py all --workers 16
+```
 
 ## License
 
-Released under the [MIT License](LICENSE).
+MIT License.

@@ -14,3 +14,4 @@ build*/
 *.out
 *.synctex.gz
 *.xdv
+paper_outputs/
